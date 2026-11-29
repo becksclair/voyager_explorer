@@ -53,6 +53,41 @@ fn check_circle(image: &DynamicImage) {
     );
 }
 
+/// The recording alternates sync pulse widths on successive traces. Look
+/// for a brightness pattern shared by most traces at the same scan phase.
+/// Neighbor subtraction cancels a smooth picture gradient, and a median
+/// rejects individual picture edges. Measure in the published PNG so this
+/// covers the complete decode, registration and display path.
+fn check_alternating_lines(image: &DynamicImage, filename: &str) {
+    let rgb = image.to_rgb8();
+    let scan = if rgb.height() > rgb.width() {
+        image::imageops::rotate90(&rgb)
+    } else {
+        rgb
+    };
+    let width = scan.width() as usize;
+    let mut differences = Vec::with_capacity(width - 2);
+    let mut squared = 0.0;
+    for row in scan.as_raw().as_chunks::<3>().0.chunks_exact(width) {
+        for channel in 0..3 {
+            differences.clear();
+            differences.extend(row.windows(3).enumerate().map(|(i, p)| {
+                let delta = 2 * i32::from(p[1][channel]) - i32::from(p[0][channel]) - i32::from(p[2][channel]);
+                if i.is_multiple_of(2) {
+                    delta
+                } else {
+                    -delta
+                }
+            }));
+            let middle = differences.len() / 2;
+            let amplitude = f64::from(*differences.select_nth_unstable(middle).1) / 4.0;
+            squared += amplitude * amplitude;
+        }
+    }
+    let rms = (squared / (3.0 * f64::from(scan.height()))).sqrt();
+    assert!(rms < 3.0, "{filename} has a coherent alternating stripe of {rms:.2}/255");
+}
+
 fn check_spectrum(image: &DynamicImage) {
     let (w, h) = image.dimensions();
     for (x_pct, dominant) in [(30, 2), (50, 1), (78, 0)] {
@@ -77,6 +112,105 @@ fn check_spectrum(image: &DynamicImage) {
             "spectrum band lost against surround"
         );
     }
+
+    // Small blocks suppress tape grain. These neutral areas are outside
+    // both the colored band and the four intervals used for calibration.
+    let rgb = image.to_rgb8();
+    let mut squared = 0.0;
+    let mut blocks = 0;
+    for y in (60..112).step_by(4).chain([152]).chain((260..300).step_by(4)) {
+        for x in (120..440).step_by(8) {
+            let mut sums = [0u32; 3];
+            for py in y..y + 4 {
+                for px in x..x + 8 {
+                    for (sum, value) in sums.iter_mut().zip(rgb.get_pixel(px, py).0) {
+                        *sum += u32::from(value);
+                    }
+                }
+            }
+            let mean = f64::from(sums.iter().sum::<u32>()) / (3.0 * 32.0);
+            squared += sums.map(|sum| (f64::from(sum) / 32.0 - mean).powi(2)).iter().sum::<f64>();
+            blocks += 1;
+        }
+    }
+    let rms = (squared / (3.0 * f64::from(blocks))).sqrt();
+    assert!(rms < 2.0, "Solar Spectrum neutral field chroma RMS {rms:.2}/255");
+}
+
+fn check_fish_shadow(image: &DynamicImage) {
+    // Two scans cross from the bright opening into dark water on its left.
+    // In the published plate that water stays flat for the next 46 pixels.
+    // The old decoder left a 33–36 level red trail at these transitions.
+    let rgb = image.to_rgb8();
+    for (x, y) in [(225u32, 90u32), (223, 109)] {
+        let patch_mean = |center: u32, c: usize| {
+            let mut sum = 0;
+            for yy in y - 3..=y + 3 {
+                for xx in center - 3..=center + 3 {
+                    sum += i32::from(rgb.get_pixel(xx, yy)[c]);
+                }
+            }
+            sum / 49
+        };
+        for c in 0..3 {
+            let near = patch_mean(x - 8, c);
+            let far = patch_mean(x - 43, c);
+            assert!(
+                (near - far).abs() < 16,
+                "Fish shadow at {x},{y}, channel {c}: {near} to {far}"
+            );
+        }
+        assert!(
+            patch_mean(x + 10, 0) - (patch_mean(x - 8, 0) + patch_mean(x - 43, 0)) / 2 > 175,
+            "Fish edge contrast at {x},{y}"
+        );
+    }
+}
+
+fn check_earth_color(image: &DynamicImage) {
+    let rgb = image.to_rgb8();
+    let region = |xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| {
+        ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+            .map(|(x, y)| rgb.get_pixel(x, y).0)
+            .collect::<Vec<_>>()
+    };
+    // Held-out lettering beneath the globe. Compare its brightest decile to
+    // the local space background. The old yellow cast lost ~45% of blue.
+    let mut glyphs = region(151..235, 431..447);
+    glyphs.sort_unstable_by_key(|p| p.iter().map(|&v| u16::from(v)).sum::<u16>());
+    let space = region(151..235, 413..428);
+    let bright = &glyphs[glyphs.len() * 9 / 10..];
+    let mean = |pixels: &[[u8; 3]], c: usize| pixels.iter().map(|p| f64::from(p[c])).sum::<f64>() / pixels.len() as f64;
+    let contrast = |c| mean(bright, c) - mean(&space, c);
+    let blue_green = contrast(2) / contrast(1);
+    assert!(
+        (0.80..1.20).contains(&blue_green),
+        "Earth scale lettering blue/green contrast {blue_green:.3}"
+    );
+
+    // These plate landmarks are independent of the scale-bar calibration.
+    let median = |pixels: Vec<[u8; 3]>| {
+        [0, 1, 2].map(|channel| {
+            let mut values: Vec<_> = pixels.iter().map(|pixel| i32::from(pixel[channel])).collect();
+            let midpoint = values.len() / 2;
+            *values.select_nth_unstable(midpoint).1
+        })
+    };
+    let space = median(region(75..185, 54..80));
+    assert!(space.into_iter().all(|value| value < 16), "space {space:?}");
+    // A separate black strip between the calibration margin and the globe
+    // measures trails without reusing either the margin or the top of frame.
+    let flank = region(38..43, 145..365);
+    let flank_rms = [0, 1, 2]
+        .map(|channel| (flank.iter().map(|pixel| f64::from(pixel[channel]).powi(2)).sum::<f64>() / flank.len() as f64).sqrt());
+    assert!(
+        flank_rms.into_iter().all(|value| value < 13.0),
+        "space beside globe RMS {flank_rms:?}"
+    );
+    let [r, g, b] = median(region(135..148, 136..147));
+    assert!(r > g + 15 && b >= g - 5 && b < r, "clouds {:?}", [r, g, b]);
+    let [r, g, b] = median(region(90..98, 331..338));
+    assert!(b > g + 8 && b > r + 8, "water {:?}", [r, g, b]);
 }
 
 #[test]
@@ -109,6 +243,7 @@ fn published_catalog_from_full_rip() {
         let channels = image.color().channel_count();
         assert_eq!(channels, fields[2].parse::<u8>().unwrap(), "{filename} channels");
         rgb += usize::from(channels == 3);
+        check_alternating_lines(&image, filename);
         let means = block_means(&image);
         assert_eq!(fields[3].len(), means.len() * 2, "{filename} baseline length");
         let expected: Vec<u8> = fields[3]
@@ -128,6 +263,8 @@ fn published_catalog_from_full_rip() {
         match count {
             1 => check_circle(&image),
             8 => check_spectrum(&image),
+            12 => check_earth_color(&image),
+            55 => check_fish_shadow(&image),
             _ => {}
         }
     }

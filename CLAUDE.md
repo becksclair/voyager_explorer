@@ -25,7 +25,8 @@ Prefer small, incremental changes that keep the app running.
   `cargo test --test excerpt_fixture_tests -- --ignored`.
 
 - `just verify-catalog` runs the full stereo asset regressions over 156 source
-  planes and 116 final images, including geometry and RGB order.
+  planes and 116 final images, including geometry, alternating scan-line
+  residue, RGB order and the color landmarks on Home.
 
 ## Architecture
 
@@ -131,8 +132,17 @@ blank lines lie outside the picture. All 156 complete source frames on this
 rip contain 520–534 detected picture lines with the calibrated defaults.
 Cadence breaks can split off real picture material. The segmenter checks
 the adjacent audio for a complete picture bounded by burst and quiet leader.
-The recording is AC-coupled; DC restoration compensates for within-line
-brightness droop. Residual tape noise and streaks can remain.
+The recording is AC-coupled. With DC restore on, the 48 kHz decoder measures
+the alternating sync pulse and its decay in the blanking interval. It uses
+that signal to choose the low-frequency correction, subtracts a consistent
+odd/even trace pattern and corrects variation in the slope between the two
+blanking intervals. Picture-row detection still uses the raw recording.
+The Solar Spectrum renderer interpolates color offsets from its measured
+black field and preserves the RGB mean and original contrast bounds.
+On Home, the renderer samples the black margin beside the globe to remove
+residual brightness at that end of each trace. Its two scale bars establish
+a 1.67× gain for the blue plane before the joint contrast stretch. Residual
+tape noise and edge trails can remain.
 Inter-image gaps
 show as 1.5–4× interval breaks in the sync cadence; the lead-in
 calibration tone sync-locks like an image and must be rejected by

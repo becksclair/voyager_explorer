@@ -65,8 +65,20 @@ The numbered PNGs contain 96 monochrome images and 20 recorded in RGB. Some
 original photographs reproduced online are in color even though the record
 contains only a single monochrome plane. The opt-in test checks every
 picture's dimensions, channel count and spatial block averages against the
-reviewed 48 kHz render. It also measures the calibration circle and checks
-color order against the solar spectrum. The reference WAV's SHA-256 is
+reviewed 48 kHz render. It also measures the calibration circle, checks for
+alternating scan-line stripes, and verifies color against the Solar Spectrum
+and Earth's scale lettering, clouds and ocean. Two dark-water measurements
+on *School of Fish* check for the longer streaks that follow a bright edge.
+
+With **DC restore** enabled, the decoder uses the alternating sync pulses
+and blank intervals in the 48 kHz recording to reduce scan-line streaks.
+On the Solar Spectrum it measures the dark field above and below the band
+to correct the color that bleeds into the background. For picture 012,
+*Home*, the two scale bars provide a blue-channel gain
+calibration. The renderer measures residual streaks in the black margin
+beside the globe and applies the blue gain before the shared contrast
+stretch, so the ocean appears blue and the clouds keep their warm cast.
+The reference WAV's SHA-256 is
 `04048a1bd4450c384b22f0e0e6b533dd75d0e3a3099c4a360e86fe75da416515`.
 
 `segment --decode-dir DIR --color` remains available for inspecting the

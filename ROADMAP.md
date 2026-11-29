@@ -246,8 +246,7 @@ functions surfaced as CLI subcommands, runnable against the real assets.
       when 2D NCC has an interior peak above its search boundary —
       registering Solar Spectrum cleanly despite its spectrally distinct
       planes while preserving pixel-accurate refinement on all other
-      triplets. Some composites look brighter than published decodes,
-      and the analog tape smear under glyphs is a source artifact.
+      triplets. Some composites look brighter than published decodes.
 - [x] Full-frame desktop preview uses detected image bounds for manual
       decoding, playback, and seeking. A window preview made during the
       scan refreshes once when bounds arrive. Display cropping trims a
@@ -264,6 +263,10 @@ functions surfaced as CLI subcommands, runnable against the real assets.
   monochrome/RGB pixels in the CLI and desktop Catalog mode.
 - [x] Calibrate scan geometry and negative-going luminance against the circle,
   and triplet order against the published Solar Spectrum.
+- [x] Use the recorded alternating sync pulses and blank intervals to reduce
+  streaking. Correct Solar Spectrum color bleed from its dark surround.
+  Calibrate Home's blue plane from its scale bars and check the
+  result against independent cloud, water and lettering landmarks.
 - [x] Recover the missing Human Anatomy, Schoolroom, and Toronto Airport
   picture edges from neighboring audio. Exercise every source plane and
   every final picture in `just verify-catalog`.

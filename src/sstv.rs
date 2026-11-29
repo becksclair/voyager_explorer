@@ -24,6 +24,7 @@ const DC_RESTORE_LEAK_HZ: f64 = 20.0;
 /// With a blanking reference to remove residual DC, a lower stabilization
 /// corner preserves more of the flat fields in the Golden Record pictures.
 const BLANKING_LEAK_HZ: f64 = 10.0;
+const MIN_SCAN_PROFILE_LINES: usize = 64;
 /// Pre-roll duration (seconds) fed into [`restore_dc_with_preroll`] before a
 /// windowed slice so the 10 Hz leak transient settles before the first line.
 pub const DC_RESTORE_PREROLL_SECS: f64 = 0.2;
@@ -486,11 +487,14 @@ impl SstvDecoder {
             // whole-file decode stops at `max_lines`, well short of the buffer.
             let decoded_end = line_ranges.last().map_or(0, |range| range.end);
             let use_blanking = sync_locked && params.mode == DecoderMode::Grayscale;
+            let remaster_scan = use_blanking && sample_rate == 48_000;
+            let fast_sync_decay = remaster_scan && has_fast_sync_decay(samples, &line_ranges);
             let leak_hz = if use_blanking { BLANKING_LEAK_HZ } else { DC_RESTORE_LEAK_HZ };
             let warmup_scale = BLANKING_LEAK_HZ / leak_hz;
             let min_preroll = (DC_RESTORE_MIN_PREROLL_SECS * warmup_scale * sample_rate as f64) as usize;
-            let restore =
-                |warmup, repeats, signal| restore_dc_with_repeated_warmup(warmup, repeats, signal, sample_rate, leak_hz);
+            let restore = |warmup, repeats, signal| {
+                restore_dc_with_repeated_warmup(warmup, repeats, signal, sample_rate, leak_hz, fast_sync_decay)
+            };
             let (mut restored, base) = if preroll.len() >= min_preroll.max(1) {
                 (restore(preroll, 1, &samples[..decoded_end]), 0)
             } else if line_ranges.len() >= 2 && line_ranges[1].start == line_ranges[0].end {
@@ -515,7 +519,11 @@ impl SstvDecoder {
             if use_blanking {
                 reference_to_blanking(&mut restored, &line_ranges, base);
             }
-            (resample_ranges(&restored, base), picture_rows)
+            let mut levels = resample_ranges(&restored, base);
+            if remaster_scan {
+                suppress_scan_residue(samples, &line_ranges, &mut levels, width);
+            }
+            (levels, picture_rows)
         } else {
             let levels = resample_ranges(samples, 0);
             let picture_rows = want_picture_rows
@@ -642,6 +650,189 @@ fn reference_to_blanking(samples: &mut [f32], lines: &[Range<usize>], base: usiz
     }
 }
 
+/// The two sync pulse widths in the 48 kHz remaster leave opposite filter
+/// tails on successive lines. Estimate the common tail from the signed
+/// difference of each line and its neighbors. Averaging those neighbors
+/// cancels a linear scene gradient across lines. The median rejects edges
+/// or dropouts that affect a minority of lines at a given scan phase.
+fn suppress_scan_residue(raw: &[f32], lines: &[Range<usize>], levels: &mut [f32], width: usize) {
+    if width < 32 {
+        return;
+    }
+
+    for run in contiguous_scan_runs(lines) {
+        if run.len() >= MIN_SCAN_PROFILE_LINES && alternating_sync_present(raw, &lines[run.clone()]) {
+            let raw_lines = &lines[run.clone()];
+            let run_levels = &mut levels[run.start * width..run.end * width];
+            subtract_alternating_profile(run_levels, width);
+            let porch = median_phase_difference(raw, raw_lines, 30..43);
+            let pulse = median_phase_difference(raw, raw_lines, 960..980);
+            // The profile need not know the exact pulse edge. The slope does
+            // rely on a trailing blank, so require the usual pulse geometry.
+            if (0.2..0.45).contains(&(porch / pulse)) {
+                subtract_blanking_drift(run_levels, width);
+            }
+        }
+    }
+}
+
+fn contiguous_scan_runs(lines: &[Range<usize>]) -> impl Iterator<Item = Range<usize>> + '_ {
+    // A gap can also change pulse parity, so each contiguous run has its own
+    // estimate. The final boundary flushes the last run.
+    (1..lines.len())
+        .filter(|&i| lines[i - 1].end != lines[i].start)
+        .chain([lines.len()])
+        .scan(0, |start, end| Some(std::mem::replace(start, end)..end))
+}
+
+/// A short blank follows the video return at about 90% of the scan on the
+/// 48 kHz remaster. Measure each trace's excess blank-to-blank slope against
+/// the common porch difference. That difference contains a fixed offset,
+/// so forcing the two porches to the same voltage would shade the picture.
+fn subtract_blanking_drift(levels: &mut [f32], width: usize) {
+    let leading = width * 4 / 100..width * 7 / 100;
+    let trailing = width * 925 / 1000..width * 94 / 100;
+    if leading.is_empty() || trailing.is_empty() {
+        return;
+    }
+    let mean = |porch: &[f32]| porch.iter().sum::<f32>() / porch.len() as f32;
+    let differences: Vec<_> = levels
+        .chunks_exact(width)
+        .map(|line| mean(&line[trailing.clone()]) - mean(&line[leading.clone()]))
+        .collect();
+    let mut sorted = differences.clone();
+    let mid = sorted.len() / 2;
+    let common = *sorted.select_nth_unstable_by(mid, f32::total_cmp).1;
+
+    let ramp: Vec<_> = (0..width)
+        .map(|x| {
+            let phase = x as f32 / width as f32;
+            ((phase - 0.055) / (0.933 - 0.055)).clamp(0.0, 1.0) * ((0.95 - phase) / 0.01).clamp(0.0, 1.0)
+        })
+        .collect();
+    let ramp_span = mean(&ramp[trailing]) - mean(&ramp[leading]);
+    for (i, line) in levels.chunks_exact_mut(width).enumerate() {
+        let mut neighbors: [f32; 5] = std::array::from_fn(|j| differences[(i + j).saturating_sub(2).min(differences.len() - 1)]);
+        neighbors.sort_unstable_by(f32::total_cmp);
+        let excess = (neighbors[2] - common) / ramp_span;
+        for (value, weight) in line.iter_mut().zip(&ramp) {
+            *value -= excess * weight;
+        }
+    }
+}
+
+fn alternating_sync_present(raw: &[f32], lines: &[Range<usize>]) -> bool {
+    // The 96–98% window is high only for the wider sync pulse.
+    let pulse_levels: Vec<_> = lines.iter().map(|line| phase_mean(raw, line, 960..980)).collect();
+    let pulse_mean = pulse_levels.iter().map(|value| value.abs()).sum::<f32>() / pulse_levels.len() as f32;
+    let mut differences: Vec<_> = pulse_levels.as_chunks::<2>().0.iter().map(|[a, b]| a - b).collect();
+    let positive = differences.iter().filter(|&&delta| delta > 0.0).count();
+    let negative = differences.iter().filter(|&&delta| delta < 0.0).count();
+    let agreement = positive.max(negative) * 8 >= differences.len() * 7;
+    let mid = differences.len() / 2;
+    let separation = differences.select_nth_unstable_by(mid, f32::total_cmp).1.abs();
+    // Check parity agreement independently of pulse separation. A damaged
+    // plate can have coherent parity even when some of its pulses are weak.
+    agreement && separation > pulse_mean * 0.1
+}
+
+fn phase_mean(raw: &[f32], line: &Range<usize>, phase: Range<usize>) -> f32 {
+    let window = &raw[line.start + line.len() * phase.start / 1000..line.start + line.len() * phase.end / 1000];
+    window.iter().sum::<f32>() / window.len().max(1) as f32
+}
+
+fn median_phase_difference(raw: &[f32], lines: &[Range<usize>], phase: Range<usize>) -> f32 {
+    let mut differences: Vec<_> = lines
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[a, b]| phase_mean(raw, a, phase.clone()) - phase_mean(raw, b, phase.clone()))
+        .collect();
+    let mid = differences.len() / 2;
+    *differences.select_nth_unstable_by(mid, f32::total_cmp).1
+}
+
+/// The recording passes have different sync-pulse decay. On the remaster,
+/// the later/earlier porch difference is 0.746–0.831 on the faster pass
+/// and 0.847–0.919 on the slower one (156 source frames measured). Both
+/// porch windows precede the video, so they also identify a window or excerpt.
+fn has_fast_sync_decay(raw: &[f32], lines: &[Range<usize>]) -> bool {
+    let Some(run) = contiguous_scan_runs(lines).max_by_key(Range::len) else {
+        return false;
+    };
+    let run = &lines[run];
+    if run.len() < MIN_SCAN_PROFILE_LINES || !alternating_sync_present(raw, run) {
+        return false;
+    }
+    let pulse = median_phase_difference(raw, run, 960..980);
+    let early = median_phase_difference(raw, run, 30..43);
+    let late = median_phase_difference(raw, run, 57..69);
+    (0.73..0.839).contains(&(late / early)) && (0.32..0.37).contains(&(early / pulse))
+}
+
+fn subtract_alternating_profile(levels: &mut [f32], width: usize) {
+    let height = levels.len() / width;
+    let get_profile = |start: usize, end: usize| {
+        // Keep representative samples from both parities, including on long
+        // previews. An odd stride continues to alternate when subsampling.
+        let stride = ((end - start) / 96).max(1) | 1;
+        let mut estimates = Vec::with_capacity((end - start).div_ceil(stride));
+        (0..width)
+            .map(|x| {
+                estimates.clear();
+                for y in (start + 1..end - 1).step_by(stride) {
+                    let center = y * width + x;
+                    let delta = (levels[center] - 0.5 * (levels[center - width] + levels[center + width])) * 0.5;
+                    estimates.push(if y.is_multiple_of(2) { delta } else { -delta });
+                }
+                let middle = estimates.len() / 2;
+                *estimates.select_nth_unstable_by(middle, f32::total_cmp).1
+            })
+            .collect::<Vec<_>>()
+    };
+    let left = get_profile(0, height / 2);
+    let right = get_profile(height / 2, height);
+
+    // Validate the profile on independently measured halves of the picture.
+    // Measure over the video region so the sync pulse itself cannot satisfy
+    // the agreement test. Smooth only the correction, over ~1% of a line.
+    let picture = width * 9 / 100..width * 89 / 100;
+    let (mut cross, mut a2, mut b2) = (0.0, 0.0, 0.0);
+    for (&a, &b) in left[picture.clone()].iter().zip(&right[picture]) {
+        cross += a * b;
+        a2 += a * a;
+        b2 += b * b;
+    }
+    if !cross.is_sign_positive() || cross * cross <= 0.85 * 0.85 * a2 * b2 {
+        return;
+    }
+
+    let radius = (width / 200).max(1);
+    let correction: Vec<_> = (0..width)
+        .map(|x| {
+            let lo = x.saturating_sub(radius);
+            let hi = (x + radius + 1).min(width);
+            let average = left[lo..hi]
+                .iter()
+                .zip(&right[lo..hi])
+                .map(|(a, b)| 0.5 * (a + b))
+                .sum::<f32>()
+                / (hi - lo) as f32;
+            // Keep the correction clear of the falling edge and the next
+            // sync pulse. Taper in the blanking intervals outside the video.
+            let phase = x as f32 / width as f32;
+            let weight = ((phase - 0.02) / 0.02).min((0.95 - phase) / 0.02).clamp(0.0, 1.0);
+            average * weight
+        })
+        .collect();
+    for (y, line) in levels.chunks_exact_mut(width).enumerate() {
+        let sign = if y.is_multiple_of(2) { 1.0 } else { -1.0 };
+        for (value, correction) in line.iter_mut().zip(&correction) {
+            *value -= sign * correction;
+        }
+    }
+}
+
 /// Compensate the recording's AC-coupling droop with a stabilized 2nd-order
 /// Butterworth inverse high-pass filter (low-shelf):
 ///
@@ -664,10 +855,18 @@ pub fn restore_dc_with_preroll(preroll: &[f32], samples: &[f32], sample_rate: u3
         samples,
         sample_rate,
         DC_RESTORE_LEAK_HZ,
+        false,
     )
 }
 
-fn restore_dc_with_repeated_warmup(warmup: &[f32], repeats: usize, samples: &[f32], sample_rate: u32, leak_hz: f64) -> Vec<f32> {
+fn restore_dc_with_repeated_warmup(
+    warmup: &[f32],
+    repeats: usize,
+    samples: &[f32],
+    sample_rate: u32,
+    leak_hz: f64,
+    fast_sync_decay: bool,
+) -> Vec<f32> {
     if samples.is_empty() || (sample_rate as f64) <= 2.0 * DC_RESTORE_CUTOFF_HZ {
         return samples.to_vec();
     }
@@ -677,14 +876,27 @@ fn restore_dc_with_repeated_warmup(warmup: &[f32], repeats: usize, samples: &[f3
     let wl = std::f64::consts::TAU * leak_hz;
 
     let k2 = k * k;
-    let w0_2 = w0 * w0;
+    // Blend the existing inverse and the one measured in the faster pass's
+    // picture-free gaps equally. Factoring the blended numerator shares the
+    // existing bounded low-frequency poles and needs only one extra shelf.
+    let (linear_term, constant) = if fast_sync_decay {
+        (k * (2.03176179 * w0), 1.41055939 * w0 * w0)
+    } else {
+        (k * w0 / q, w0 * w0)
+    };
     let wl_2 = wl * wl;
     let a0 = k2 + k * wl / q + wl_2;
-    let b0 = (k2 + k * w0 / q + w0_2) / a0;
-    let b1 = (2.0 * w0_2 - 2.0 * k2) / a0;
-    let b2 = (k2 - k * w0 / q + w0_2) / a0;
+    let b0 = (k2 + linear_term + constant) / a0;
+    let b1 = (2.0 * constant - 2.0 * k2) / a0;
+    let b2 = (k2 - linear_term + constant) / a0;
     let a1 = (2.0 * wl_2 - 2.0 * k2) / a0;
     let a2 = (k2 - k * wl / q + wl_2) / a0;
+    let shelf_zero = 14.84231499 * w0;
+    let shelf_pole = 13.3943 * w0;
+    let shelf_scale = k + shelf_pole;
+    let shelf_b0 = (k + shelf_zero) / shelf_scale;
+    let shelf_b1 = (shelf_zero - k) / shelf_scale;
+    let shelf_a1 = (shelf_pole - k) / shelf_scale;
 
     // Remove any buffer-wide DC bias (e.g. ADC offset) before filtering so the
     // low shelf cannot amplify a constant offset into a startup ramp.
@@ -698,36 +910,29 @@ fn restore_dc_with_repeated_warmup(warmup: &[f32], repeats: usize, samples: &[f3
     let dc_mean = if count > 0 { sum / count as f64 } else { 0.0 };
 
     let (mut x1, mut x2, mut y1, mut y2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-    for _ in 0..repeats {
-        for &sample in warmup {
-            let x0 = if sample.is_finite() {
-                f64::from(sample) - dc_mean
-            } else {
-                0.0
-            };
-            let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-            x2 = x1;
-            x1 = x0;
-            y2 = y1;
-            y1 = y0;
-        }
-    }
-
-    let mut out = Vec::with_capacity(samples.len());
-    for &sample in samples {
+    let mut shelf_out = 0.0;
+    let mut filter = |sample: f32| {
         let x0 = if sample.is_finite() {
             f64::from(sample) - dc_mean
         } else {
             0.0
         };
         let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-        out.push(y0 as f32);
+        if fast_sync_decay {
+            shelf_out = shelf_b0 * y0 + shelf_b1 * y1 - shelf_a1 * shelf_out;
+        }
         x2 = x1;
         x1 = x0;
         y2 = y1;
         y1 = y0;
+        (if fast_sync_decay { shelf_out } else { y0 }) as f32
+    };
+    for _ in 0..repeats {
+        for &sample in warmup {
+            filter(sample);
+        }
     }
-    out
+    samples.iter().copied().map(filter).collect()
 }
 
 /// Resample one line of samples to `width` luminance levels, appending to
@@ -1334,6 +1539,109 @@ mod tests {
 
         for line in samples.as_chunks::<LINE>().0 {
             assert!((line[225] - 0.25).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn alternating_sync_correction_preserves_picture_detail_across_a_sync_gap() {
+        const WIDTH: usize = 100;
+        const HEIGHT: usize = 160;
+        let mut raw = vec![0.0; (HEIGHT + 1) * WIDTH];
+        let mut levels = Vec::with_capacity(WIDTH * HEIGHT);
+        let mut lines = Vec::new();
+        let mut expected = Vec::new();
+        for y in 0..HEIGHT {
+            // One missing trace reverses parity in the decoded line order.
+            let recorded_y = y + usize::from(y >= HEIGHT / 2);
+            let start = recorded_y * WIDTH;
+            lines.push(start..start + WIDTH);
+            let sign = if recorded_y.is_multiple_of(2) { 1.0 } else { -1.0 };
+            if sign > 0.0 {
+                raw[start + 96..start + 98].fill(0.1);
+                raw[start + 3] = 0.034;
+            }
+            for x in 0..WIDTH {
+                let detail = if x.is_multiple_of(3) { 0.2 } else { 0.0 };
+                let picture = if (9..89).contains(&x) {
+                    y as f32 * 0.001 + detail
+                } else {
+                    0.0
+                };
+                expected.push(picture);
+                levels.push(picture + sign * (0.05 - x as f32 * 0.001));
+            }
+        }
+
+        // Without alternating raw sync pulses, alternate-line content is left alone.
+        let mut no_alternating_sync = levels.clone();
+        suppress_scan_residue(&vec![0.0; raw.len()], &lines, &mut no_alternating_sync, WIDTH);
+        assert_eq!(no_alternating_sync, levels);
+
+        suppress_scan_residue(&raw, &lines, &mut levels, WIDTH);
+        for (line, expected) in levels.as_chunks::<WIDTH>().0.iter().zip(expected.as_chunks::<WIDTH>().0) {
+            for (&actual, &expected) in line[9..89].iter().zip(&expected[9..89]) {
+                assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn blanking_drift_removes_excess_slope_and_preserves_common_shading() {
+        const WIDTH: usize = 432;
+        let mut levels = Vec::new();
+        let mut original = Vec::new();
+        for slope in [0.02, 0.02, 0.02, 0.0, 0.0, 0.0, -0.02, -0.02, -0.02] {
+            for x in 0..WIDTH {
+                let position = x as f32 / WIDTH as f32;
+                let picture = 0.4 * position + if x.is_multiple_of(2) { 0.05 } else { 0.0 };
+                original.push(picture);
+                levels.push(picture + slope * ((position - 0.055) / (0.933 - 0.055)).clamp(0.0, 1.0));
+            }
+        }
+        subtract_blanking_drift(&mut levels, WIDTH);
+        for (actual, expected) in levels.as_chunks::<WIDTH>().0.iter().zip(original.as_chunks::<WIDTH>().0) {
+            for (&got, &want) in actual[40..384].iter().zip(&expected[40..384]) {
+                assert!((got - want).abs() < 1e-4, "{got} != {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn sync_decay_detection_distinguishes_recording_passes() {
+        const PERIOD: usize = 400;
+        let lines: Vec<_> = (0..80).map(|line| line * PERIOD..(line + 1) * PERIOD).collect();
+        let waveform = |decay: f32| {
+            let mut out = vec![0.0; lines.len() * PERIOD];
+            for line in lines.iter().step_by(2) {
+                out[line.start + PERIOD * 960 / 1000..line.start + PERIOD * 980 / 1000].fill(0.1);
+                out[line.start + PERIOD * 30 / 1000..line.start + PERIOD * 43 / 1000].fill(0.034);
+                out[line.start + PERIOD * 57 / 1000..line.start + PERIOD * 69 / 1000].fill(0.034 * decay);
+            }
+            out
+        };
+        assert!(has_fast_sync_decay(&waveform(0.75), &lines));
+        assert!(!has_fast_sync_decay(&waveform(0.86), &lines));
+        assert!(!has_fast_sync_decay(&waveform(0.75), &lines[..32]));
+    }
+
+    #[test]
+    fn fast_decay_restoration_lifts_the_lows_and_passes_the_video_band() {
+        let sr = 48_000u32;
+        // Gain of the inverse on a tone, measured after its start-up settles.
+        let gain = |hz: f32, fast_sync_decay: bool| {
+            let tone: Vec<f32> = (0..sr).map(|i| (2.0 * PI * hz * i as f32 / sr as f32).sin()).collect();
+            let restored = restore_dc_with_repeated_warmup(&[], 0, &tone, sr, BLANKING_LEAK_HZ, fast_sync_decay);
+            let rms = |signal: &[f32]| (signal.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / signal.len() as f64).sqrt();
+            let settled = tone.len() / 2;
+            rms(&restored[settled..]) / rms(&tone[settled..])
+        };
+
+        // The faster pass droops further, so its inverse lifts the lows more.
+        assert!(gain(60.0, true) > 1.5 * gain(60.0, false));
+        // Picture detail well above both corners comes through unchanged.
+        for fast_sync_decay in [false, true] {
+            let high = gain(8_000.0, fast_sync_decay);
+            assert!((high - 1.0).abs() < 0.02, "8 kHz gain {high} (fast decay: {fast_sync_decay})");
         }
     }
 
