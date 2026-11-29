@@ -15,8 +15,7 @@
 //! How much leader a frame keeps varies from none to a fifth of its lines,
 //! so the picture cannot be cropped by a fixed fraction; it is found here
 //! per frame. Measured on the 156 frames of the 48 kHz rip: the burst is 20
-//! lines, up to 11 blank lines follow it, and the picture is 519–534 lines
-//! in the 153 ranges that hold all of it (the segmenter cuts three short).
+//! lines, up to 11 blank lines follow it, and the picture is 520–534 lines.
 
 use std::ops::Range;
 
@@ -26,8 +25,19 @@ const MEASURED_COLS: (usize, usize) = (15, 85);
 
 /// Activity is measured on this many block means per line, not on single
 /// levels: averaging neighbours removes noise above the video band, which
-/// the 384 kHz masters carry on leader and picture lines alike.
+/// the 384 kHz masters carry on leader and picture lines alike. A line with
+/// fewer than twice as many levels is measured on single levels, unless its
+/// source is oversampled (see [`OVERSAMPLED_SAMPLES_PER_LEVEL`]).
 const ACTIVITY_BLOCKS_PER_LINE: usize = 256;
+
+/// Source samples per level from which a resampled line counts as
+/// oversampled. At the default 432 levels per line a level averages 7.4
+/// samples of a 384 kHz master, which leaves the noise above the video band
+/// in it: measured on single levels, 27 of the masters' 156 frames keep
+/// leader in their picture. The 48 kHz rip has fewer samples than levels and
+/// no such noise, and averaging its levels in pairs costs The Sun ten
+/// picture lines.
+const OVERSAMPLED_SAMPLES_PER_LEVEL: usize = 2;
 
 /// A line is leader when its activity is under this multiple of the frame's
 /// noise floor. Leader lines measure up to 1.75× the floor and the quietest
@@ -73,9 +83,12 @@ const MIN_QUIET_ROWS: usize = 16;
 /// the frame start when no burst comes before it. The rip has at most 11.
 const MAX_BLANK_ROWS: usize = 16;
 
+/// Quiet lines after the picture needed to confirm a segmentation repair.
+pub(super) const TRAILING_LEADER_ROWS: usize = 16;
+
 /// Fewest lines of a picture with a burst before it and leader after it,
-/// which is a picture the frame holds whole. The rip has at least 523.
-const MIN_WHOLE_PICTURE_ROWS: usize = 500;
+/// which is a picture the frame holds whole. The rip has at least 520.
+pub(crate) const MIN_WHOLE_PICTURE_ROWS: usize = 500;
 
 /// Most lines a picture can have. The rip has at most 534; anything much
 /// longer has leader in it.
@@ -105,18 +118,36 @@ const MAX_QUIET_OUTLIERS: usize = 2;
 /// no burst, and a picture that is quiet along one edge only. Those quiet
 /// lines are then taken for leader. No frame of the rip is like that.
 pub fn find_picture_rows(levels: &[f32], width: usize) -> Option<Range<usize>> {
-    let half_period = width / (2 * BURST_PERIODS_PER_LINE);
-    if half_period < 2 || levels.is_empty() || !levels.len().is_multiple_of(width) {
+    find_picture_rows_resampled(levels, width, width)
+}
+
+/// [`find_picture_rows`] for levels resampled from `samples_per_line` source
+/// samples per scan line. An oversampled source (see
+/// [`OVERSAMPLED_SAMPLES_PER_LEVEL`]) is always measured on block means.
+pub(crate) fn find_picture_rows_resampled(levels: &[f32], width: usize, samples_per_line: usize) -> Option<Range<usize>> {
+    if width < 4 * BURST_PERIODS_PER_LINE || levels.is_empty() || !levels.len().is_multiple_of(width) {
         return None;
     }
-    let cols = width * MEASURED_COLS.0 / 100..width * MEASURED_COLS.1 / 100;
-    let block = (width / ACTIVITY_BLOCKS_PER_LINE).max(1);
+    let oversampled = samples_per_line >= OVERSAMPLED_SAMPLES_PER_LEVEL * width;
     let rows: Vec<RowStats> = levels
         .chunks_exact(width)
-        .map(|line| RowStats::measure(&line[cols.clone()], block, half_period))
+        .map(|line| RowStats::measure_line(line, oversampled))
         .collect();
+    picture_rows(&rows, false)
+}
 
-    let burst = burst_rows(&rows);
+/// Measure rows directly from the synchronized audio during segmentation.
+/// A repair needs a measured noise floor, a start burst and trailing leader.
+pub(crate) fn find_picture_on_syncs(samples: &[f32], syncs: &[usize], require_whole: bool) -> Option<Range<usize>> {
+    let rows: Vec<_> = syncs
+        .windows(2)
+        .map(|sync| RowStats::measure_line(&samples[sync[0]..sync[1]], false))
+        .collect();
+    picture_rows(&rows, require_whole)
+}
+
+fn picture_rows(rows: &[RowStats], require_whole: bool) -> Option<Range<usize>> {
+    let burst = burst_rows(rows);
 
     let mut quiet: Vec<f64> = rows
         .iter()
@@ -140,20 +171,34 @@ pub fn find_picture_rows(levels: &[f32], width: usize) -> Option<Range<usize>> {
     };
     let mut measured = None;
     for outliers in 0..=MAX_QUIET_OUTLIERS {
-        match leader_floor(&quiet[outliers..]).map(|floor| picture_above(LEADER_ACTIVITY_FACTOR * floor)) {
+        let Some(floor) = leader_floor(&quiet[outliers..]) else {
+            break;
+        };
+        let threshold = LEADER_ACTIVITY_FACTOR * floor;
+        match picture_above(threshold) {
             // Leader and nothing else.
-            Some(None) => return None,
+            None => return None,
             // Too long to be a picture: the floor was read from a line far
             // quieter than the leader, and the leader came through with it.
             // Set that line aside and measure again.
-            Some(Some(found)) if found.len() > MAX_PICTURE_ROWS => continue,
-            Some(Some(found)) if fits_frame_layout(&found, &burst) => measured = Some(found),
+            Some(found) if found.len() > MAX_PICTURE_ROWS => continue,
+            Some(found) if fits_frame_layout(&found, &burst) => measured = Some((found, threshold)),
             _ => {}
         }
         break;
     }
-    // With no floor to trust, nothing outside a burst is leader.
-    let picture = measured.or_else(|| picture_above(f64::NEG_INFINITY))?;
+    let picture = if require_whole {
+        let (picture, threshold) = measured?;
+        let has_burst = burst[..picture.start].iter().any(|&row| row);
+        let trailing = rows.get(picture.end..picture.end + TRAILING_LEADER_ROWS)?;
+        let has_trailing_leader = trailing.iter().all(|r| r.activity <= threshold);
+        (has_burst && has_trailing_leader && picture.len() >= MIN_WHOLE_PICTURE_ROWS).then_some(picture)?
+    } else {
+        // With no floor to trust, nothing outside a burst is leader.
+        measured
+            .map(|(picture, _)| picture)
+            .or_else(|| picture_above(f64::NEG_INFINITY))?
+    };
     (picture.len() >= rows.len() / 4).then_some(picture)
 }
 
@@ -201,6 +246,20 @@ struct RowStats {
 }
 
 impl RowStats {
+    fn measure_line(line: &[f32], oversampled: bool) -> Self {
+        let width = line.len();
+        let cols = width * MEASURED_COLS.0 / 100..width * MEASURED_COLS.1 / 100;
+        // Rounded down, a line narrower than two blocks' worth of levels is
+        // not averaged at all. An oversampled source cannot do without.
+        let block = if oversampled {
+            width.div_ceil(ACTIVITY_BLOCKS_PER_LINE).max(2)
+        } else {
+            (width / ACTIVITY_BLOCKS_PER_LINE).max(1)
+        };
+        let half_period = (width / (2 * BURST_PERIODS_PER_LINE)).max(1);
+        Self::measure(&line[cols], block, half_period)
+    }
+
     fn measure(line: &[f32], block: usize, half_period: usize) -> Self {
         let n = line.len();
         let means: Vec<f64> = line
@@ -313,13 +372,17 @@ mod tests {
 
     /// Build a frame from `(kind, line count)` sections.
     fn frame(sections: &[(Line, usize)]) -> Vec<f32> {
+        frame_at(WIDTH, sections)
+    }
+
+    fn frame_at(width: usize, sections: &[(Line, usize)]) -> Vec<f32> {
         let mut noise = Noise(1);
         let mut levels = Vec::new();
         let mut row = 0usize;
         for &(kind, count) in sections {
             for _ in 0..count {
-                for x in 0..WIDTH {
-                    let t = x as f32 / WIDTH as f32;
+                for x in 0..width {
+                    let t = x as f32 / width as f32;
                     levels.push(match kind {
                         Line::Leader => 0.1 + LEADER_NOISE * noise.next(),
                         // The tone is not locked to the line, so its phase
@@ -437,6 +500,35 @@ mod tests {
             *v = 0.1 + (*v - 0.1) * 0.1;
         }
         assert_eq!(find_picture_rows(&levels, WIDTH), Some(70..70 + PICTURE));
+    }
+
+    #[test]
+    fn oversampled_source_is_measured_on_block_means_at_any_width() {
+        // 432 levels per line is under two blocks' worth. Noise above the
+        // video band, here opposite on the two levels of each pair, is the
+        // same on every line and hides the picture unless it is averaged out.
+        const NARROW: usize = 432;
+        let mut levels = frame_at(
+            NARROW,
+            &[
+                (Line::Leader, 40),
+                (Line::Burst, 20),
+                (Line::Leader, 10),
+                (Line::Picture, PICTURE),
+                (Line::Leader, 60),
+            ],
+        );
+        let mut hiss = Noise(3);
+        for [even, odd] in levels.as_chunks_mut::<2>().0 {
+            let level = 0.002 * hiss.next();
+            *even += level;
+            *odd -= level;
+        }
+        assert_eq!(find_picture_rows(&levels, NARROW), None);
+        assert_eq!(
+            find_picture_rows_resampled(&levels, NARROW, 8 * NARROW),
+            Some(70..70 + PICTURE)
+        );
     }
 
     #[test]

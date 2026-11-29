@@ -24,10 +24,24 @@ Prefer small, incremental changes that keep the app running.
   rows, burst-open frames not sheared, Earth-triplet composites) run with
   `cargo test --test excerpt_fixture_tests -- --ignored`.
 
+- `just verify-catalog` runs the full stereo asset regressions over 156 source
+  planes and 116 final images, including geometry, alternating scan-line
+  residue, RGB order and the color landmarks on Home.
+
 ## Architecture
 
 - `main.rs` — eframe entry point plus clap CLI: `batch`, the diagnostics
   subcommands (flattened from `cli.rs`), and a `--load <wav>` GUI flag.
+- `catalog_render.rs` maps each published catalog entry to its source ranges
+  and renders the oriented picture. The desktop Catalog preview and its PNG
+  export share these pixels with the `catalog --input WAV --output NEW_DIR`
+  command. Color planes use the intersection of their registered picture
+  rows. Partial scans, excerpts, mono files and duplicated stereo channels
+  fall back to single-frame decoding.
+- `destripe.rs` estimates narrow scan-column offsets from smooth regions of
+  a decoded monochrome picture or RGB composite. The catalog renderer runs it
+  on request after normalization and before the published rotation or flip,
+  so it follows the direction of the original scan.
 - `cli.rs` — diagnostics harness: `decode` (time window → PNG with
   rotate/flip/invert/gamma), `spectrogram`, `syncs`, `classify`, `stats`,
   `segment` (auto image-boundary catalog, optional per-image PNG decode
@@ -38,7 +52,10 @@ Prefer small, incremental changes that keep the app running.
   and panel wiring. Orchestration lives in `services/`. The preview
   decodes one whole image at the playhead, from per-image ranges
   (`find_image_bounds`) scanned in the background on load/channel switch.
-  With no bounds available, it decodes a `decode_window_secs` window.
+  In Catalog mode on a stereo file, it waits for the scan before rendering
+  at the current playhead. If the file has no catalog, a pending request uses
+  the diagnostic fallback. Otherwise, with no bounds available, it decodes a
+  `decode_window_secs` window.
   A window decode made during a scan (Decode button or seek) refreshes
   once at the current playhead if the scan finds an image and no later
   decode supersedes it. A still-current decode dropped by a worker restart
@@ -57,14 +74,24 @@ Prefer small, incremental changes that keep the app running.
   `decode`/`segment`/`batch`, "DC restore" in GUI; GUI batch inherits
   the active preview `DecoderParams` with the batch panel's mode;
   windowed decodes warm the filter on `DC_RESTORE_PREROLL_SECS` of
-  preceding audio; standalone slices, and windows with under 30 ms of
-  audio before them, warm on their first two contiguous scan lines; sync
+  preceding audio. Sync-locked grayscale lines use the median blanking
+  level after sync to correct their baseline. Short windows (under 60 ms
+  of pre-roll for sync-locked grayscale) warm on their first two contiguous scan lines; sync
   tracking and picture-row detection still measure the raw signal),
   anti-aliased per-line resampling, percentile normalization with
   `invert`/`gamma`.
   The 1200 Hz FFT tone detector remains for navigation only (tone regions,
   not per-line syncs). PseudoColor (3 scanlines as RGB) is a legacy mode;
-  real Voyager color (frame triplets) is Phase 14.
+  catalog mode uses registered RGB frame triplets.
+- `sstv/` — the opt-in `RestorationTrial` stages behind
+  `DecoderParams::restoration_trial` (`catalog --trial`, GUI Trial menu):
+  `timing` (`fractional` module, sub-sample sync boundaries), `brightness`
+  (leading-blank offsets) and `trails` (bright-region response). Each stage
+  includes the ones before it. Whole-file batch trials (GUI or `batch --trial`)
+  use the full scan track, segment it with `find_image_bounds` and fit each
+  detected frame separately. The output keeps leader rows and a single
+  normalization across the file. The interactive preview and batches without an
+  eligible trial keep the 16,384-line limit.
 - `analysis/` — `spectrogram` (STFT → labeled PNG), `stats` (RMS/peak/
   ZCR/crest/dominant), `classify` (silence/tone/image-periodic/broadband
   segments), `sync` (spike+falling-edge line detector, predictive
@@ -78,8 +105,9 @@ Prefer small, incremental changes that keep the app running.
   runs and tone-classified runs), `picture` (`find_picture_rows`: the
   rows of one decoded frame that hold the picture, found from raw levels
   by dropping leader lines, which are flat to the noise floor, and the
-  start burst), plus the one-shot `compute_spectrum` (linear magnitude;
-  UI converts to dB).
+  start burst; levels resampled from an oversampled source such as the
+  384 kHz masters are always measured on block means), plus the one-shot
+  `compute_spectrum` (linear magnitude; UI converts to dB).
 - `pipeline.rs`, `batch.rs` — decode pipeline (`PipelineResult` →
   egui/PNG images; `to_egui_image(crop_sync)` transposes to the published
   orientation, with optional display-only cropping: a segmented,
@@ -112,20 +140,45 @@ Prefer small, incremental changes that keep the app running.
   independent of decoder internals; no binary fixtures in git).
 
 Rip-specific decoding facts (verified): assets are float32 WAV; the
-48 kHz remaster needs no polarity inversion; decoded images need
-rotate90 + horizontal flip for correct orientation; lines are ~8.32 ms
-(≈400 samples at 48 kHz). Catalog slots are ~5.8 s apart with ~550–750
-sync-locked lines per image (not the nominal 512). Inside a segmented
-range a complete picture is 519–534 lines (three ranges on the rip are
-cut short); the rest is leader (none to a fifth of the range), a 20-line
-start burst (a tone at 16 periods per line, not line-locked: its peaks
-also recur 410 samples apart at 48 kHz, close enough to a 400-sample line
-to capture a tracker seeded on it; the sync spike is present throughout)
-and up to 11 blank lines after it. The recording is AC-coupled: a line
-that starts at picture black drifts back toward mid-grey over roughly a
-fifth of the line, so with DC restore off black-background diagrams
-decode with a grey background and a dark strip at the line start. That
-strip is picture; DC restore (default on) flattens the background.
+48 kHz remaster carries negative-going video. Resample each ~8.32 ms line
+(≈400 samples at 48 kHz) to 432 output samples. Transpose the scan and apply
+the catalog entry's published orientation. Color planes arrive red, green,
+then blue. Slots are ~5.8 s apart. The leader, 20-line start burst and
+blank lines lie outside the picture. All 156 complete source frames on this
+rip contain 520–534 detected picture lines with the calibrated defaults.
+Cadence breaks can split off real picture material. The segmenter checks
+the adjacent audio for a complete picture bounded by burst and quiet leader.
+The recording is AC-coupled. With DC restore on, the 48 kHz decoder measures
+the alternating sync pulse and its decay in the blanking interval. It uses
+that signal to choose the low-frequency correction, subtracts a consistent
+odd/even trace pattern and corrects variation in the slope between the two
+blanking intervals. Picture-row detection still uses the raw recording.
+The opt-in `--centered-timing` flag (GUI: Centered scan timing) applies the
+circle-derived, mean-centered sampling curve to DC-restored, sync-locked
+48 kHz grayscale planes at the calibrated scan width of 432. Catalog RGB
+uses the same curve for each plane. The curve tapers inside the display
+crop, preserving the edge sampling bins and the mean scan position. Both
+modes have full-rip regressions.
+The catalog restoration trials refine sub-sample sync boundaries in each
+contiguous run of credible alternating pulses. They anchor mean picture
+position to the stock boundaries and sample the restored waveform on either
+the standard or centered grid. Raw segmentation, detected picture rows and
+the RGB registration control use the established pipeline. The cumulative
+brightness stage removes part of each trace’s agreeing leading-blank residual
+after parity/drift correction and protects broad picture edges. Its contrast
+thresholds use detected picture rows within each run, falling back to the
+run span when no picture rows are available there. The trails
+stage fits the measured sync decay to one of two source-calibrated responses.
+It combines an integral with an 80-column exponential, centers by pulse parity,
+and projects out the blank-to-blank ramp. It measures this shape before the
+drift correction and subtracts at most one quarter after brightness correction,
+capped to 1% of the picture span.
+The Solar Spectrum renderer interpolates color offsets from its measured
+black field and preserves the RGB mean and original contrast bounds.
+On Home, the renderer samples the black margin beside the globe to remove
+residual brightness at that end of each trace. Its two scale bars establish
+a 1.67× gain for the blue plane before the joint contrast stretch. Residual
+tape noise and edge trails can remain.
 Inter-image gaps
 show as 1.5–4× interval breaks in the sync cadence; the lead-in
 calibration tone sync-locks like an image and must be rejected by

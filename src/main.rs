@@ -12,8 +12,10 @@ pub mod audio;
 pub mod audio_state;
 pub mod batch;
 pub mod catalog;
+pub mod catalog_render;
 pub mod cli;
 pub mod config;
+pub mod destripe;
 pub mod error;
 pub mod image_output;
 pub mod metrics;
@@ -60,6 +62,14 @@ enum Commands {
         /// Disable AC-coupling DC restoration (inverse high-pass filter)
         #[arg(long, default_value_t = false)]
         no_dc_restore: bool,
+
+        /// Use centered scan timing for 48 kHz grayscale with DC restore
+        #[arg(long)]
+        centered_timing: bool,
+
+        /// Cumulative restoration trial for calibrated 48 kHz scans
+        #[arg(long, value_enum, default_value_t = sstv::RestorationTrial::Off)]
+        trial: sstv::RestorationTrial,
     },
 
     /// Diagnostics: decode windows, spectrograms, sync detection, stats
@@ -101,15 +111,18 @@ fn main() -> eframe::Result {
             output,
             mode,
             no_dc_restore,
+            centered_timing,
+            trial,
         }) => {
             let args = batch::BatchArgs {
                 input_pattern: input,
                 output_dir: output,
                 mode: mode.into(),
                 dc_restore: !no_dc_restore,
+                centered_timing,
             };
 
-            if let Err(e) = batch::run_batch_processing(args) {
+            if let Err(e) = batch::run_batch_with_trial(args, trial) {
                 tracing::error!("Batch processing failed: {:#}", e);
                 std::process::exit(1);
             }

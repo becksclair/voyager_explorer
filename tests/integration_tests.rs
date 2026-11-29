@@ -117,11 +117,15 @@ fn test_full_workflow_wav_to_image() {
     assert!(!decoded_pixels.is_empty(), "Should decode some pixels");
 
     // Width contract: full rows only
-    assert_eq!(decoded_pixels.len() % 512, 0, "Decoded pixels must form complete rows");
+    assert_eq!(
+        decoded_pixels.len() % params.effective_width(),
+        0,
+        "Decoded pixels must form complete rows"
+    );
 
     // Test image creation
-    let image = image_from_pixels(&decoded_pixels, DecoderMode::Grayscale, 512);
-    assert_eq!(image.size[0], 512); // Width should be 512
+    let image = image_from_pixels(&decoded_pixels, DecoderMode::Grayscale, params.effective_width());
+    assert_eq!(image.size[0], params.effective_width());
     assert!(image.size[1] > 0); // Height should be positive
     assert_eq!(image.pixels.len(), image.size[0] * image.size[1]); // Correct pixel count
 
@@ -249,6 +253,7 @@ fn test_parameter_variations() {
 
     // Test polarity inversion: same geometry, flipped brightness
     let params_normal = DecoderParams {
+        invert: false,
         line_duration_ms: 10.0,
         sync_lock: false,
         mode: DecoderMode::Grayscale,
@@ -275,4 +280,30 @@ fn test_parameter_variations() {
         ((mean_normal + mean_inverted) - 255.0).abs() < 16.0,
         "inversion should mirror brightness: {mean_normal:.1} + {mean_inverted:.1} != ~255"
     );
+}
+
+#[test]
+fn batch_exit_status_reflects_whether_any_matched_file_succeeded() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("out");
+    // Escaped so that a temp path holding glob metacharacters still matches.
+    let pattern = format!("{}/*.wav", glob::Pattern::escape(dir.path().to_str().unwrap()));
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_voyager_explorer"))
+            .args(["batch", "--input", &pattern, "--output"])
+            .arg(&output_dir)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run().status.success(), "an empty match is a successful no-op");
+    std::fs::write(dir.path().join("a-bad.wav"), b"invalid WAV").unwrap();
+    std::fs::write(dir.path().join("z-bad.wav"), b"invalid WAV").unwrap();
+    assert_eq!(run().status.code(), Some(1));
+    assert_eq!(std::fs::read_dir(&output_dir).unwrap().count(), 0);
+
+    let good = create_test_sstv_wav(48_000, 0.1);
+    std::fs::copy(good.path(), dir.path().join("good.wav")).unwrap();
+    assert!(run().status.success(), "a partial success should keep its output");
+    assert!(image::open(output_dir.join("good.png")).unwrap().height() > 0);
 }

@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 
 use crate::audio::WavReader;
 use crate::pipeline::DecodingPipeline;
-use crate::sstv::{DecoderMode, DecoderParams};
+use crate::sstv::{DecoderMode, DecoderParams, RestorationTrial};
 
 #[derive(Debug)]
 pub struct BatchArgs {
@@ -13,67 +13,98 @@ pub struct BatchArgs {
     pub output_dir: PathBuf,
     pub mode: DecoderMode,
     pub dc_restore: bool,
+    pub centered_timing: bool,
 }
 
 pub fn run_batch_processing(args: BatchArgs) -> Result<()> {
+    run_batch_with_trial(args, RestorationTrial::Off)
+}
+
+pub(crate) fn run_batch_with_trial(args: BatchArgs, trial: RestorationTrial) -> Result<()> {
     tracing::info!("Starting batch processing");
     tracing::info!("Input pattern: {}", args.input_pattern);
     tracing::info!("Output directory: {:?}", args.output_dir);
     tracing::info!("Mode: {:?}", args.mode);
     tracing::info!("DC restore: {}", args.dc_restore);
+    tracing::info!("Centered timing requested: {}", args.centered_timing);
+    tracing::info!("Restoration trial: {:?}", trial);
 
-    // Create output directory if it doesn't exist
-    fs::create_dir_all(&args.output_dir).context("Failed to create output directory")?;
+    // Capture inputs before creating the output or any missing parent directories.
+    let resolved_output_dir = fs::canonicalize(&args.output_dir).ok();
 
-    // Find files matching the pattern
-    let paths: Vec<PathBuf> = glob::glob(&args.input_pattern)
-        .context("Failed to read glob pattern")?
-        .filter_map(|entry| entry.ok())
-        .collect();
+    // Find files matching the pattern. A broad pattern such as `dir/*` also
+    // matches `--output dir/out`, which is never an input.
+    let mut paths = Vec::new();
+    let mut glob_errors = 0usize;
+    for entry in glob::glob(&args.input_pattern).context("Failed to read glob pattern")? {
+        match entry {
+            Ok(path) => {
+                if resolved_output_dir.is_none() || fs::canonicalize(&path).ok() != resolved_output_dir {
+                    paths.push(path);
+                }
+            }
+            Err(error) => {
+                glob_errors += 1;
+                tracing::error!("Failed to traverse glob entry: {error}");
+            }
+        }
+    }
 
     if paths.is_empty() {
+        anyhow::ensure!(
+            glob_errors == 0,
+            "Failed to enumerate files matching pattern {:?} ({glob_errors} traversal error(s))",
+            args.input_pattern
+        );
+        fs::create_dir_all(&args.output_dir).context("Failed to create output directory")?;
         tracing::warn!("No files found matching pattern: {}", args.input_pattern);
         return Ok(());
     }
 
-    tracing::info!("Found {} files to process", paths.len());
+    fs::create_dir_all(&args.output_dir).context("Failed to create output directory")?;
+
+    let total = paths.len();
+    tracing::info!("Found {total} files to process");
 
     let pipeline = DecodingPipeline::new();
     let params = DecoderParams {
         mode: args.mode,
         dc_restore: args.dc_restore,
+        centered_timing: args.centered_timing,
+        restoration_trial: trial,
         ..DecoderParams::default()
     };
 
+    let mut failed = 0;
     for path in paths {
         tracing::info!("Processing file: {:?}", path);
 
         match process_file(&path, &args.output_dir, &pipeline, &params) {
-            Ok(_) => tracing::info!("Successfully processed {:?}", path),
-            Err(e) => tracing::error!("Failed to process {:?}: {:#}", path, e),
+            Ok(()) => tracing::info!("Successfully processed {:?}", path),
+            Err(e) => {
+                failed += 1;
+                tracing::error!("Failed to process {:?}: {:#}", path, e);
+            }
         }
     }
 
-    tracing::info!("Batch processing complete");
+    anyhow::ensure!(failed < total, "All {total} matched inputs failed");
+    tracing::info!(succeeded = total - failed, failed, "Batch processing complete");
     Ok(())
 }
 
 fn process_file(input_path: &Path, output_dir: &Path, pipeline: &DecodingPipeline, params: &DecoderParams) -> Result<()> {
     // No context here: the load error already names the operation and path.
     let reader = WavReader::from_file(input_path)?;
+    params.warn_if_centered_timing_unsupported(reader.sample_rate);
 
     // Use left channel by default for batch processing
     let samples = reader.get_samples(crate::audio::WaveformChannel::Left);
 
     // Decode
     let result = pipeline
-        .process(samples, params, reader.sample_rate)
+        .process_batch(samples, params, reader.sample_rate)
         .context("Failed to decode audio")?;
-
-    if result.pixels.is_empty() {
-        tracing::warn!("No image data decoded for {:?}", input_path);
-        return Ok(());
-    }
 
     // Convert to image
     let image_buffer = result.to_dynamic_image().context("Failed to convert pixel data to image")?;
@@ -136,6 +167,36 @@ mod tests {
     }
 
     #[test]
+    fn test_output_dir_matched_by_the_pattern_is_not_an_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let output_dir = dir.path().join("out");
+        fs::create_dir(&output_dir).unwrap();
+        run_batch_processing(BatchArgs {
+            input_pattern: format!("{}/*", glob::Pattern::escape(&dir.path().to_string_lossy())),
+            output_dir,
+            mode: DecoderMode::Grayscale,
+            dc_restore: true,
+            centered_timing: false,
+        })
+        .expect("an empty match is a successful no-op");
+    }
+
+    #[test]
+    fn creating_output_parents_does_not_add_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let output_dir = dir.path().join("new/out");
+        run_batch_processing(BatchArgs {
+            input_pattern: format!("{}/*", glob::Pattern::escape(&dir.path().to_string_lossy())),
+            output_dir: output_dir.clone(),
+            mode: DecoderMode::Grayscale,
+            dc_restore: true,
+            centered_timing: false,
+        })
+        .expect("creating new/out should not introduce a match for the input pattern");
+        assert!(output_dir.is_dir());
+    }
+
+    #[test]
     fn test_run_batch_processing_honors_dc_restore_flag() {
         let dir = tempfile::tempdir().unwrap();
         let wav_path = dir.path().join("sample.wav");
@@ -163,6 +224,7 @@ mod tests {
             output_dir: out_on.clone(),
             mode: DecoderMode::Grayscale,
             dc_restore: true,
+            centered_timing: false,
         })
         .unwrap();
         run_batch_processing(BatchArgs {
@@ -170,11 +232,41 @@ mod tests {
             output_dir: out_off.clone(),
             mode: DecoderMode::Grayscale,
             dc_restore: false,
+            centered_timing: false,
         })
         .unwrap();
 
         let bytes_on = fs::read(out_on.join("sample.png")).unwrap();
         let bytes_off = fs::read(out_off.join("sample.png")).unwrap();
         assert_ne!(bytes_on, bytes_off, "dc_restore flag had no effect on batch output");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_batch_processing_errors_on_unreadable_glob_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root ignores mode 000; check once before running the batch.
+        let bypassed = fs::read_dir(&locked).is_ok();
+
+        let pattern = format!("{}/*.wav", locked.display());
+        let res = run_batch_processing(BatchArgs {
+            input_pattern: pattern,
+            output_dir: dir.path().join("out"),
+            mode: DecoderMode::Grayscale,
+            dc_restore: true,
+            centered_timing: false,
+        });
+
+        // Restore permissions before asserting so tempdir cleanup always succeeds.
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+
+        if !bypassed {
+            assert!(res.is_err(), "glob traversal error should not exit Ok(())");
+        }
     }
 }

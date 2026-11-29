@@ -174,6 +174,18 @@ impl WavReader {
         })
     }
 
+    /// Catalog channel order only distinguishes sides when the WAV actually
+    /// carries different signals on its left and right channels.
+    pub(crate) fn has_distinct_stereo_channels(&self) -> bool {
+        self.channels == 2
+            && (self.left_channel.len() != self.right_channel.len()
+                || self
+                    .left_channel
+                    .iter()
+                    .zip(self.right_channel.iter())
+                    .any(|(l, r)| l != r && !(l.is_nan() && r.is_nan())))
+    }
+
     pub fn get_samples(&self, channel: WaveformChannel) -> &[f32] {
         match channel {
             WaveformChannel::Left => &self.left_channel,
@@ -304,6 +316,7 @@ mod tests {
 
         assert_eq!(reader.sample_rate, 44100);
         assert_eq!(reader.channels, 1);
+        assert!(!reader.has_distinct_stereo_channels());
         assert_eq!(reader.left_channel.len(), 5);
         assert_eq!(reader.right_channel.len(), 5);
 
@@ -324,6 +337,7 @@ mod tests {
 
         assert_eq!(reader.sample_rate, 48000);
         assert_eq!(reader.channels, 2);
+        assert!(reader.has_distinct_stereo_channels());
         assert_eq!(reader.left_channel.len(), 3);
         assert_eq!(reader.right_channel.len(), 3);
 
@@ -333,6 +347,20 @@ mod tests {
 
         assert_eq!(reader.left_channel.as_ref(), expected_left.as_slice());
         assert_eq!(reader.right_channel.as_ref(), expected_right.as_slice());
+    }
+
+    #[test]
+    fn duplicated_stereo_signal_cannot_identify_catalog_sides() {
+        let file = create_test_wav(&[100, 100, 200, 200], 48_000, 2);
+        assert!(!WavReader::from_file(file.path()).unwrap().has_distinct_stereo_channels());
+
+        let reader = WavReader {
+            left_channel: vec![0.25, f32::NAN, -0.5].into(),
+            right_channel: vec![0.25, f32::NAN, -0.5].into(),
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        assert!(!reader.has_distinct_stereo_channels());
     }
 
     #[test]

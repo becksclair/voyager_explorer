@@ -7,7 +7,7 @@ use crate::sstv::DecoderMode;
 /// # Arguments
 /// * `pixels` - Pixel data (Grayscale: 1 byte/pixel, Color: 3 bytes/pixel RGB)
 /// * `mode` - Decoder mode to interpret the pixel data
-/// * `width` - Image width in pixels; pass `DecoderParams.width` (default 512)
+/// * `width` - Image width in pixels; pass `DecoderParams.width` (default 432)
 ///
 /// # Returns
 /// A ColorImage of the given width

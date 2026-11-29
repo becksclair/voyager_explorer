@@ -192,6 +192,7 @@ mod tests {
 
         let plain = DecoderParams {
             dc_restore: false,
+            invert: false,
             sync_lock: false,
             ..DecoderParams::default()
         };

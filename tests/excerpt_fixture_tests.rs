@@ -78,7 +78,7 @@ fn excerpt_frames_crop_to_their_pictures() {
         })
         .collect();
 
-    // Pictures on this rip run 519-534 lines.
+    // Pictures on this rip run 520-534 lines.
     for (i, (_, rows)) in pictures.iter().enumerate() {
         assert!(
             (515..=540).contains(&rows.len()),
@@ -132,7 +132,7 @@ fn excerpt_frames_opening_on_a_burst_are_not_sheared() {
 }
 
 /// The "Home"/Earth color triplet must register and composite. On the left
-/// channel it is frames 13 (blue), 14 (green), 15 (red); see `catalog.rs`.
+/// channel it is frames 13 (red), 14 (green), 15 (blue); see `catalog.rs`.
 /// `composite_triplet_levels` takes the planes in `[red, green, blue]` order
 /// on the raw decoded levels and crops to the registered overlap.
 #[test]
@@ -161,7 +161,7 @@ fn excerpt_earth_triplet_composites() {
             .decode_levels(&samples[b.start_sample..b.end_sample], &params, reader.sample_rate)
             .unwrap_or_else(|e| panic!("decode frame {idx}: {e:#}"))
     };
-    let (red, grn, blu) = (decode(15), decode(14), decode(13));
+    let (red, grn, blu) = (decode(13), decode(14), decode(15));
 
     let img = composite_triplet_levels([&red, &grn, &blu], width, false, 1.0).expect("Earth triplet composites");
 
@@ -182,7 +182,7 @@ fn excerpt_earth_triplet_composites() {
     );
 }
 
-/// The Solar Spectrum triplet (left channel frames 7=blue, 8=green, 9=red)
+/// The Solar Spectrum triplet (left channel frames 7=red, 8=green, 9=blue)
 /// carries spectrally distinct absorption bands across its three planes, so
 /// global NCC slides the bands onto each other. Anchoring registration to each
 /// plane's detected `picture_rows` keeps the full picture intact and preserves
@@ -210,7 +210,7 @@ fn excerpt_solar_spectrum_triplet_registers_with_picture_rows() {
             .decode_levels_with_metadata(preroll, &samples[b.start_sample..b.end_sample], &params, reader.sample_rate)
             .unwrap_or_else(|e| panic!("decode frame {idx}: {e:#}"))
     };
-    let (red, grn, blu) = (decode(9), decode(8), decode(7));
+    let (red, grn, blu) = (decode(7), decode(8), decode(9));
     let pic_rows = [red.picture_rows.clone(), grn.picture_rows.clone(), blu.picture_rows.clone()];
 
     let img = composite_triplet_levels_with_picture_rows([&red.levels, &grn.levels, &blu.levels], &pic_rows, width, false, 1.0)
@@ -226,7 +226,7 @@ fn excerpt_solar_spectrum_triplet_registers_with_picture_rows() {
 
     // Inside the picture's central spectrum band (cols 45%..65%), each channel's
     // absorption trough sits in a distinct region along the scan-line axis:
-    // red trough < green trough < blue trough, well separated (>40 rows apart).
+    // blue trough < green trough < red trough, well separated (>40 rows apart).
     let rgb = img.to_rgb8();
     let c0 = (width * 45 / 100) as u32;
     let c1 = (width * 65 / 100) as u32;
@@ -239,7 +239,7 @@ fn excerpt_solar_spectrum_triplet_registers_with_picture_rows() {
     let g_trough = trough_row(1);
     let b_trough = trough_row(2);
     assert!(
-        g_trough > r_trough + 40 && b_trough > g_trough + 40,
+        g_trough > b_trough + 40 && r_trough > g_trough + 40,
         "expected distinct ordered R/G/B spectral troughs, got R={r_trough} G={g_trough} B={b_trough}"
     );
 }
@@ -288,7 +288,7 @@ fn excerpt_window_across_image_boundary_reacquires_leader_phase() {
     }
 }
 
-/// DC restoration must flatten the AC-coupling droop on black-background
+/// DC restoration must flatten the AC-coupling droop on uniform-background
 /// diagrams (Frame 0: Calibration Circle) relative to an un-restored decode.
 #[test]
 #[ignore = "requires assets/golden_record_excerpt_48k.wav (just fixtures)"]
@@ -314,8 +314,8 @@ fn excerpt_dc_restore_flattens_black_diagram_background() {
         )
         .expect("raw decode");
 
-    // Average pure-black border rows 50..80 (after start burst, before circle).
-    let width = 512usize;
+    // Average uniform border rows 50..80 (after start burst, before circle).
+    let width = DecoderParams::default().effective_width();
     let col_std = |levels: &[f32]| -> f64 {
         let mut avg = vec![0.0f64; width];
         for row in 50..80 {

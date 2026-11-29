@@ -72,6 +72,8 @@ fn offset_correlation(source: &[u8], decoded: &[u8], width: usize, offset: usize
 fn dc_coupled_params() -> DecoderParams {
     DecoderParams {
         dc_restore: false,
+        invert: false,
+        width: 512,
         ..DecoderParams::default()
     }
 }
@@ -188,7 +190,14 @@ fn roundtrip_ac_coupled_requires_dc_restore() {
 
     let decoder = SstvDecoder::new();
     let restored = decoder
-        .decode(&ac_audio, &DecoderParams::default(), sample_rate)
+        .decode(
+            &ac_audio,
+            &DecoderParams {
+                dc_restore: true,
+                ..dc_coupled_params()
+            },
+            sample_rate,
+        )
         .expect("decode with dc_restore");
     let unrestored = decoder
         .decode(&ac_audio, &dc_coupled_params(), sample_rate)
