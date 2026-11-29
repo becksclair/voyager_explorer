@@ -14,8 +14,7 @@ use crate::audio::{WavReader, WaveformChannel};
 #[cfg(feature = "audio_playback")]
 use crate::audio_state::AudioError;
 use crate::audio_state::AudioPlaybackState;
-use crate::catalog::FRAMES_PER_CHANNEL;
-use crate::catalog_render::{catalog_pictures, CatalogPicture, CatalogRenderOptions};
+use crate::catalog_render::{catalog_pictures, has_complete_catalog_channel, CatalogPicture, CatalogRenderOptions};
 use crate::config::AppConfig;
 use crate::error::VoyagerError;
 use crate::metrics::AppMetrics;
@@ -166,7 +165,7 @@ pub struct VoyagerApp {
     /// at a time from these, so a multi-image file shows a recognizable frame
     /// instead of an arbitrary time window.
     image_bounds: Vec<Range<usize>>,
-    image_bounds_rx: Option<std::sync::mpsc::Receiver<Vec<Range<usize>>>>,
+    image_bounds_rx: Option<std::sync::mpsc::Receiver<Vec<crate::analysis::ImageBounds>>>,
     catalog_pictures: Vec<CatalogPicture>,
     /// The latest preview requested during the scan. Catalog requests wait for
     /// bounds; diagnostic requests can show a window in the meantime.
@@ -522,7 +521,7 @@ impl VoyagerApp {
                 }
                 ctx.request_repaint();
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(200)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 tracing::warn!("Sync scan thread exited without a result");
                 self.sync_scan_rx = None;
@@ -556,16 +555,13 @@ impl VoyagerApp {
         std::thread::spawn(move || {
             let start = Instant::now();
             let params = crate::analysis::SegmentImagesParams::default();
-            let ranges: Vec<Range<usize>> = crate::analysis::find_image_bounds(&samples, sample_rate, &params)
-                .into_iter()
-                .map(|b| b.start_sample..b.end_sample)
-                .collect();
+            let bounds = crate::analysis::find_image_bounds(&samples, sample_rate, &params);
             tracing::info!(
-                count = ranges.len(),
+                count = bounds.len(),
                 elapsed_ms = start.elapsed().as_millis() as u64,
                 "Background image-bounds scan completed"
             );
-            let _ = tx.send(ranges);
+            let _ = tx.send(bounds);
         });
         self.image_bounds_rx = Some(rx);
     }
@@ -595,16 +591,14 @@ impl VoyagerApp {
         };
         let waiting_for_catalog = self.awaiting_catalog_scan();
         match rx.try_recv() {
-            Ok(ranges) => {
-                self.image_bounds = ranges;
-                if self.image_bounds.len() == FRAMES_PER_CHANNEL
-                    && self.wav_reader.as_ref().is_some_and(WavReader::has_distinct_stereo_channels)
-                {
+            Ok(bounds) => {
+                let complete_catalog = has_complete_catalog_channel(&bounds);
+                self.image_bounds = bounds.into_iter().map(|b| b.start_sample..b.end_sample).collect();
+                if complete_catalog && self.wav_reader.as_ref().is_some_and(WavReader::has_distinct_stereo_channels) {
                     self.catalog_pictures = catalog_pictures(self.selected_channel);
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(200));
                 return;
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1098,6 +1092,40 @@ impl VoyagerApp {
         let samples_elapsed = (start_time.elapsed().as_secs_f32() * reader.sample_rate as f32) as usize;
         Some(self.playback_start_position + samples_elapsed)
     }
+    /// Parameters passed to the GUI batch runner, reflecting the effective
+    /// `sync_lock` state (Catalog mode always sync-locks and hides the toggle).
+    fn batch_params(&self) -> DecoderParams {
+        DecoderParams {
+            mode: self.batch_panel.selected_mode,
+            sync_lock: self.catalog_active() || self.params.sync_lock,
+            ..self.params
+        }
+    }
+
+    /// Whether a parameter change should immediately re-render the current
+    /// preview (including paused Grayscale previews when a prerequisite of
+    /// centered timing or restoration trials flips).
+    fn should_refresh_preview_on_param_change(&self, params_before: &DecoderParams) -> bool {
+        let timing_inputs_changed = (self.params.centered_timing
+            || self.params.restoration_trial != crate::sstv::RestorationTrial::Off)
+            && (self.params.dc_restore != params_before.dc_restore || self.params.sync_lock != params_before.sync_lock);
+        self.catalog_active()
+            || timing_inputs_changed
+            || self.params.centered_timing != params_before.centered_timing
+            || self.params.restoration_trial != params_before.restoration_trial
+    }
+
+    fn schedule_background_repaints(&self, ctx: &egui::Context) {
+        if self.decode_worker.pending() > 0 {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        if self.restart_retry.is_pending() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.image_bounds_rx.is_some() || self.sync_scan_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
 }
 
 impl eframe::App for VoyagerApp {
@@ -1110,10 +1138,7 @@ impl eframe::App for VoyagerApp {
             match self.batch_panel.output_dir.clone() {
                 Some(output_dir) => {
                     let queue = self.batch_panel.queue.clone();
-                    let params = DecoderParams {
-                        mode: self.batch_panel.selected_mode,
-                        ..self.params
-                    };
+                    let params = self.batch_params();
                     let cancel_flag = self.batch_runner.start(queue, output_dir, params);
                     self.batch_panel.cancel_flag = Some(cancel_flag);
                     ctx.request_repaint();
@@ -1216,31 +1241,20 @@ impl eframe::App for VoyagerApp {
             self.error_message = Some("Worker thread crashed or timed out, restarting...".to_string());
             self.restart_worker();
         }
-        // Re-send a decode the restart dropped, playing or paused. One that
-        // is waiting out the retry interval needs a repaint to come due,
-        // since a paused, idle UI stops repainting.
+        // Re-send a decode the restart dropped, playing or paused.
         if self.restart_retry.take_due(Instant::now()) {
             self.decode_at_position(self.current_position_samples);
             self.restart_retry.mark_retried();
-        } else if self.restart_retry.is_pending() {
-            ctx.request_repaint_after(Duration::from_millis(100));
         }
 
         // Re-send a live decode that was dropped on a full queue, but only now
         // that `poll` above may have freed a slot — not every frame while the
-        // worker is busy. `decode_at_position` clears the retry flag on entry
-        // and re-arms it only if this attempt is dropped again, so this cannot
-        // spin: with a free slot the request is accepted and the flag clears.
-        if self.pending_image_retry && self.decode_worker.pending() < self.config.worker.max_queue_size {
+        // worker is busy, and never bypassing a pending restart cooldown.
+        if self.pending_image_retry
+            && !self.restart_retry.is_pending()
+            && self.decode_worker.pending() < self.config.worker.max_queue_size
+        {
             self.decode_at_position(self.current_position_samples);
-        }
-
-        // Keep the frame loop alive while a decode is in flight so its result
-        // is polled within a frame. A paused, idle UI otherwise stops
-        // repainting, leaving a finished result uncollected and the preview
-        // stale until the next input event.
-        if self.decode_worker.pending() > 0 {
-            ctx.request_repaint_after(Duration::from_millis(33));
         }
 
         // Update playback position if playing. The position comes from the
@@ -1343,10 +1357,19 @@ impl eframe::App for VoyagerApp {
                     total_secs,
                 ) {
                     match action {
-                        ControlAction::OpenWav => self.handle_load_wav(),
+                        ControlAction::OpenWav => {
+                            self.handle_load_wav();
+                            ctx.request_repaint();
+                        }
                         ControlAction::TogglePlayback => self.toggle_playback(),
-                        ControlAction::StopPlayback => self.stop_and_rewind(),
-                        ControlAction::SeekToNextSync => self.seek_to_next_sync(),
+                        ControlAction::StopPlayback => {
+                            self.stop_and_rewind();
+                            ctx.request_repaint();
+                        }
+                        ControlAction::SeekToNextSync => {
+                            self.seek_to_next_sync();
+                            ctx.request_repaint();
+                        }
                     }
                 }
             });
@@ -1370,6 +1393,7 @@ impl eframe::App for VoyagerApp {
                     &self.sync_positions,
                 ) {
                     self.seek_to_position(new_pos);
+                    ctx.request_repaint();
                 }
             });
 
@@ -1618,14 +1642,11 @@ impl eframe::App for VoyagerApp {
                             ctx.request_repaint();
                         }
                     } else if self.params != params_before {
-                        // A paused grayscale preview must also follow controls that
-                        // turn the selected trial off or back on.
-                        let trial_inputs_changed = self.params.restoration_trial != crate::sstv::RestorationTrial::Off
-                            && (self.params.dc_restore != params_before.dc_restore || self.params.sync_lock != params_before.sync_lock);
-                        if catalog_active || trial_inputs_changed || self.params.centered_timing != params_before.centered_timing || self.params.restoration_trial != params_before.restoration_trial {
+                        if self.should_refresh_preview_on_param_change(&params_before) {
                             // Keep the current picture visible while the new settings render.
                             self.last_decode_error = None;
                             self.decode_at_position(self.current_position_samples);
+                            ctx.request_repaint();
                         } else {
                             self.last_requested_image_start = None;
                         }
@@ -1739,17 +1760,34 @@ impl eframe::App for VoyagerApp {
                     });
                 });
             });
+
+        // Schedule polling after all UI panels run so background scans, retries,
+        // and decodes started by paused UI interactions still wake the loop.
+        self.schedule_background_repaints(ctx);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        catalog_pictures, PreviewMode, RestartRetry, VoyagerApp, WaveformChannel, FRAMES_PER_CHANNEL, RESTART_RETRY_INTERVAL,
-    };
+    use super::{catalog_pictures, PreviewMode, RestartRetry, VoyagerApp, WaveformChannel, RESTART_RETRY_INTERVAL};
+    use crate::analysis::ImageBounds;
+    use crate::catalog::FRAMES_PER_CHANNEL;
+    use crate::sstv::{DecoderParams, RestorationTrial};
     use std::time::{Duration, Instant};
 
-    fn scanning_stereo() -> (VoyagerApp, std::sync::mpsc::Sender<Vec<std::ops::Range<usize>>>) {
+    fn test_bound(start_sample: usize, end_sample: usize, line_count: usize) -> ImageBounds {
+        ImageBounds {
+            start_sample,
+            end_sample,
+            start_secs: 0.0,
+            end_secs: 0.0,
+            line_count,
+            median_interval_samples: 400.0,
+            confidence: 1.0,
+        }
+    }
+
+    fn scanning_stereo() -> (VoyagerApp, std::sync::mpsc::Sender<Vec<ImageBounds>>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let app = VoyagerApp {
             wav_reader: Some(crate::audio::WavReader {
@@ -1845,8 +1883,12 @@ mod tests {
         assert_eq!(app.decode_worker.pending(), 0);
 
         // The two seeks land on different catalog pictures.
-        tx.send((0..FRAMES_PER_CHANNEL).map(|i| i * 400..(i + 1) * 400).collect())
-            .unwrap();
+        tx.send(
+            (0..FRAMES_PER_CHANNEL)
+                .map(|i| test_bound(i * 400, (i + 1) * 400, 520))
+                .collect(),
+        )
+        .unwrap();
         app.poll_image_bounds(&ctx);
         assert!(app.catalog_active());
         assert_eq!(app.last_requested_image_start, Some(2_000));
@@ -1980,5 +2022,88 @@ mod tests {
         retry.on_restart(true);
         retry.on_new_request();
         assert!(!retry.take_due(Instant::now()));
+    }
+
+    #[test]
+    fn incomplete_catalog_channel_falls_back_to_diagnostic_preview() {
+        let ctx = egui::Context::default();
+        let (mut app, tx) = scanning_stereo();
+        app.wav_reader = Some(crate::audio::WavReader {
+            left_channel: vec![0.0; FRAMES_PER_CHANNEL * 800].into(),
+            right_channel: vec![0.1; FRAMES_PER_CHANNEL * 800].into(),
+            sample_rate: 8_000,
+            channels: 2,
+        });
+        app.seek_to_next_sync();
+        let mut bounds: Vec<_> = (0..FRAMES_PER_CHANNEL)
+            .map(|i| test_bound(i * 800, (i + 1) * 800, 520))
+            .collect();
+        bounds[FRAMES_PER_CHANNEL - 1].line_count = 319;
+        tx.send(bounds).unwrap();
+        app.poll_image_bounds(&ctx);
+        assert!(!app.catalog_active(), "truncated final frame must not activate catalog mode");
+        assert_eq!(
+            app.decode_worker.pending(),
+            1,
+            "deferred request should fall back to diagnostic decode"
+        );
+    }
+
+    #[test]
+    fn centered_timing_prerequisite_toggles_refresh_paused_grayscale_preview() {
+        let mut app = VoyagerApp {
+            preview_mode: PreviewMode::Grayscale,
+            params: DecoderParams {
+                centered_timing: true,
+                restoration_trial: RestorationTrial::Off,
+                dc_restore: true,
+                sync_lock: true,
+                ..DecoderParams::default()
+            },
+            ..VoyagerApp::default()
+        };
+
+        for field in ["dc_restore", "sync_lock"] {
+            let before_off = app.params;
+            if field == "dc_restore" {
+                app.params.dc_restore = false;
+            } else {
+                app.params.sync_lock = false;
+            }
+            assert!(
+                app.should_refresh_preview_on_param_change(&before_off),
+                "disabling {field} with centered_timing on should refresh preview"
+            );
+
+            let before_on = app.params;
+            if field == "dc_restore" {
+                app.params.dc_restore = true;
+            } else {
+                app.params.sync_lock = true;
+            }
+            assert!(
+                app.should_refresh_preview_on_param_change(&before_on),
+                "re-enabling {field} with centered_timing on should refresh preview"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_batch_inherits_sync_lock_even_when_unchecked_in_grayscale() {
+        let mut app = VoyagerApp {
+            preview_mode: PreviewMode::Catalog,
+            params: DecoderParams {
+                sync_lock: false,
+                restoration_trial: RestorationTrial::Trails,
+                ..DecoderParams::default()
+            },
+            ..VoyagerApp::default()
+        };
+        app.catalog_pictures = catalog_pictures(WaveformChannel::Left);
+        assert!(app.catalog_active());
+        assert!(app.batch_params().sync_lock);
+
+        app.preview_mode = PreviewMode::Grayscale;
+        assert!(!app.batch_params().sync_lock);
     }
 }

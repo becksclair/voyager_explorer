@@ -34,18 +34,34 @@ pub(crate) fn run_batch_with_trial(args: BatchArgs, trial: RestorationTrial) -> 
 
     // Find files matching the pattern. A broad pattern such as `dir/*` also
     // matches `--output dir/out`, which is never an input.
-    let paths: Vec<PathBuf> = glob::glob(&args.input_pattern)
-        .context("Failed to read glob pattern")?
-        .filter_map(|entry| entry.ok())
-        .filter(|path| resolved_output_dir.is_none() || fs::canonicalize(path).ok() != resolved_output_dir)
-        .collect();
-
-    fs::create_dir_all(&args.output_dir).context("Failed to create output directory")?;
+    let mut paths = Vec::new();
+    let mut glob_errors = 0usize;
+    for entry in glob::glob(&args.input_pattern).context("Failed to read glob pattern")? {
+        match entry {
+            Ok(path) => {
+                if resolved_output_dir.is_none() || fs::canonicalize(&path).ok() != resolved_output_dir {
+                    paths.push(path);
+                }
+            }
+            Err(error) => {
+                glob_errors += 1;
+                tracing::error!("Failed to traverse glob entry: {error}");
+            }
+        }
+    }
 
     if paths.is_empty() {
+        anyhow::ensure!(
+            glob_errors == 0,
+            "Failed to enumerate files matching pattern {:?} ({glob_errors} traversal error(s))",
+            args.input_pattern
+        );
+        fs::create_dir_all(&args.output_dir).context("Failed to create output directory")?;
         tracing::warn!("No files found matching pattern: {}", args.input_pattern);
         return Ok(());
     }
+
+    fs::create_dir_all(&args.output_dir).context("Failed to create output directory")?;
 
     let total = paths.len();
     tracing::info!("Found {total} files to process");
@@ -223,5 +239,39 @@ mod tests {
         let bytes_on = fs::read(out_on.join("sample.png")).unwrap();
         let bytes_off = fs::read(out_off.join("sample.png")).unwrap();
         assert_ne!(bytes_on, bytes_off, "dc_restore flag had no effect on batch output");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_batch_processing_errors_on_unreadable_glob_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let pattern = format!("{}/*.wav", locked.display());
+        let res = run_batch_processing(BatchArgs {
+            input_pattern: pattern,
+            output_dir: dir.path().join("out"),
+            mode: DecoderMode::Grayscale,
+            dc_restore: true,
+            centered_timing: false,
+        });
+
+        // Restore permissions before asserting so tempdir cleanup always succeeds.
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+
+        // Root ignores chmod 000; only assert failure when the directory was actually unreadable.
+        if fs::read_dir(&locked).is_ok() {
+            // Re-lock momentarily to check if the current uid bypasses mode 000.
+            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o000));
+            let bypassed = fs::read_dir(&locked).is_ok();
+            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+            if !bypassed {
+                assert!(res.is_err(), "glob traversal error should not exit Ok(())");
+            }
+        }
     }
 }

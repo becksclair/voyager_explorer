@@ -201,8 +201,12 @@ fn recover_picture_edges(
         let fused_before = previous.is_some() && fused_cuts.binary_search(&original.start).is_ok();
         let fused_after = next.is_some_and(|next| fused_cuts.binary_search(&next.start_sample).is_ok());
         let mut expanded = original.clone();
-        let left_limit = previous.map_or(0, |b| if fused_before { b.start_sample } else { b.end_sample });
-        let right_limit = next.map_or(samples.len(), |b| if fused_after { b.end_sample } else { b.start_sample });
+        let left_limit = previous
+            .map_or(0, |b| if fused_before { b.start_sample } else { b.end_sample })
+            .min(original.start);
+        let right_limit = next
+            .map_or(samples.len(), |b| if fused_after { b.end_sample } else { b.start_sample })
+            .max(original.end);
         let left = left_limit.max(original.start.saturating_sub(limit));
         let right = right_limit.min(original.end + limit);
         if left + TRAILING_LEADER_ROWS * period > original.start && right < original.end + TRAILING_LEADER_ROWS * period {

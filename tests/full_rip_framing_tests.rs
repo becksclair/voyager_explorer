@@ -234,3 +234,20 @@ fn full_rip_batch_applies_trails_through_the_last_picture_on_both_sides() {
         check_batch_png(input, output.path(), &trails, &trails_levels.levels);
     }
 }
+
+#[test]
+#[ignore = "requires assets/golden_record_stereo_48k.wav"]
+fn truncated_464s_cut_is_rejected_as_incomplete_catalog() {
+    let reader = WavReader::from_file("assets/golden_record_stereo_48k.wav").expect("load the full rip");
+    let cut_samples = (464 * reader.sample_rate as usize).min(reader.left_channel.len());
+    for (channel, samples) in [
+        ("left", &reader.left_channel[..cut_samples]),
+        ("right", &reader.right_channel[..cut_samples]),
+    ] {
+        let bounds = find_image_bounds(samples, reader.sample_rate, &SegmentImagesParams::default());
+        assert!(
+            !voyager_explorer::catalog_render::has_complete_catalog_channel(&bounds),
+            "{channel}: 464s cut truncates the final picture and must not qualify as a complete catalog channel"
+        );
+    }
+}

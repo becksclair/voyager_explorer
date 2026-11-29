@@ -85,13 +85,13 @@ Prefer small, incremental changes that keep the app running.
   catalog mode uses registered RGB frame triplets.
 - `sstv/` — the opt-in `RestorationTrial` stages behind
   `DecoderParams::restoration_trial` (`catalog --trial`, GUI Trial menu):
-  `fractional` (sub-sample sync boundaries), `brightness` (leading-blank
-  offsets) and `trails` (bright-region response). Each stage includes the
-  ones before it. Whole-file batch trials (GUI or `batch --trial`) use the
-  full scan track, segment it with `find_image_bounds` and fit each detected
-  frame separately. The output keeps leader rows and a single normalization
-  across the file. The interactive preview and batches without an eligible
-  trial keep the 16,384-line limit.
+  `timing` (`fractional` module, sub-sample sync boundaries), `brightness`
+  (leading-blank offsets) and `trails` (bright-region response). Each stage
+  includes the ones before it. Whole-file batch trials (GUI or `batch --trial`)
+  use the full scan track, segment it with `find_image_bounds` and fit each
+  detected frame separately. The output keeps leader rows and a single
+  normalization across the file. The interactive preview and batches without an
+  eligible trial keep the 16,384-line limit.
 - `analysis/` — `spectrogram` (STFT → labeled PNG), `stats` (RMS/peak/
   ZCR/crest/dominant), `classify` (silence/tone/image-periodic/broadband
   segments), `sync` (spike+falling-edge line detector, predictive

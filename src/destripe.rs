@@ -163,6 +163,9 @@ fn fit_offsets<const C: usize>(
         .iter()
         .enumerate()
         .map(|(x, estimate)| {
+            if !fitted.contains(&x) {
+                return [0.0; C];
+            }
             let neighbors =
                 &estimates[x.saturating_sub(PROFILE_RADIUS).max(fitted.start)..(x + PROFILE_RADIUS + 1).min(fitted.end)];
             std::array::from_fn(|c| {

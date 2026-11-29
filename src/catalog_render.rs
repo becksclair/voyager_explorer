@@ -5,10 +5,18 @@ use std::ops::Range;
 use anyhow::{ensure, Context, Result};
 use image::{DynamicImage, GrayImage, RgbImage};
 
+use crate::analysis::picture::MIN_WHOLE_PICTURE_ROWS;
+use crate::analysis::ImageBounds;
 use crate::audio::WaveformChannel;
 use crate::catalog::{channel_catalog, color_triplets, FRAMES_PER_CHANNEL};
 use crate::pipeline::{display_crop_cols, registration_lags};
 use crate::sstv::{normalize_levels, percentile_bounds, DecoderParams, SstvDecoder, DC_RESTORE_PREROLL_SECS};
+
+/// Whether segmented bounds cover a complete 78-frame catalog channel without
+/// truncated pictures (for example, a recording cut mid-frame).
+pub fn has_complete_catalog_channel(bounds: &[ImageBounds]) -> bool {
+    bounds.len() == FRAMES_PER_CHANNEL && bounds.iter().all(|b| b.line_count >= MIN_WHOLE_PICTURE_ROWS)
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CatalogRenderOptions {
@@ -145,7 +153,7 @@ pub fn render_picture_with_options(
         rows.end = rows.end.min(picture.end as i64 - lag);
     }
     ensure!(rows.start < rows.end, "registered pictures do not overlap");
-    let calibrate_home = ranges.ordinal == 12 && planes.len() == 3 && params.dc_restore;
+    let calibrate_home = ranges.ordinal == 12 && planes.len() == 3 && params.dc_restore && params.invert;
     if calibrate_home {
         reference_home_space(&mut planes, width);
     }
@@ -335,7 +343,7 @@ fn published_orientation(image: DynamicImage, ordinal: usize) -> DynamicImage {
 
 #[cfg(test)]
 mod tests {
-    use super::{reference_home_space, reference_spectrum_field};
+    use super::{has_complete_catalog_channel, reference_home_space, reference_spectrum_field, ImageBounds, FRAMES_PER_CHANNEL};
 
     #[test]
     fn home_space_reference_blackens_a_bright_margin_and_fades_into_the_scan() {
@@ -387,5 +395,25 @@ mod tests {
         let mut small = vec![bias; traces * 20];
         reference_spectrum_field(&mut small, traces, 20);
         assert_eq!(small, vec![bias; traces * 20]);
+    }
+
+    #[test]
+    fn catalog_completeness_check_rejects_truncated_final_frame() {
+        let mut bounds: Vec<_> = (0..FRAMES_PER_CHANNEL)
+            .map(|i| ImageBounds {
+                start_sample: i * 1000,
+                end_sample: (i + 1) * 1000,
+                start_secs: 0.0,
+                end_secs: 0.0,
+                line_count: 520,
+                median_interval_samples: 400.0,
+                confidence: 1.0,
+            })
+            .collect();
+        assert!(has_complete_catalog_channel(&bounds));
+        bounds[FRAMES_PER_CHANNEL - 1].line_count = 450;
+        assert!(!has_complete_catalog_channel(&bounds));
+        bounds.pop();
+        assert!(!has_complete_catalog_channel(&bounds));
     }
 }

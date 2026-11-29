@@ -88,7 +88,7 @@ pub(super) const TRAILING_LEADER_ROWS: usize = 16;
 
 /// Fewest lines of a picture with a burst before it and leader after it,
 /// which is a picture the frame holds whole. The rip has at least 520.
-pub(super) const MIN_WHOLE_PICTURE_ROWS: usize = 500;
+pub(crate) const MIN_WHOLE_PICTURE_ROWS: usize = 500;
 
 /// Most lines a picture can have. The rip has at most 534; anything much
 /// longer has leader in it.

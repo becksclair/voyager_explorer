@@ -545,13 +545,8 @@ impl SstvDecoder {
         // at every detected sync keeps timing error from accumulating (slant).
         // Sync detection always runs on the raw signal so DC restoration cannot
         // perturb spike/dip thresholds.
-        let (line_ranges, sync_locked) = self.segment_lines(samples, params, sample_rate, samples_per_line, max_lines);
+        let (mut line_ranges, sync_locked) = self.segment_lines(samples, params, sample_rate, samples_per_line, max_lines);
 
-        if batch_trial && line_ranges.len() > u32::MAX as usize / params.effective_width() {
-            return Err(VoyagerError::Decoder(DecoderError::InvalidParams {
-                reason: "Batch scan exceeds the supported PNG pixel count".to_string(),
-            }));
-        }
         let scan = Scan {
             params,
             sample_rate,
@@ -560,7 +555,7 @@ impl SstvDecoder {
         };
         let measure = sync_locked
             && params.mode == DecoderMode::Grayscale
-            && (request != DecodeRequest::Levels
+            && (request == DecodeRequest::Frame
                 || (params.restoration_trial != RestorationTrial::Off && params.supports_centered_timing(sample_rate)));
         if batch_trial && sync_locked {
             let settings = SegmentImagesParams {
@@ -571,12 +566,26 @@ impl SstvDecoder {
                 ..Default::default()
             };
             let frames = find_image_bounds(samples, sample_rate, &settings);
+            let has_alternating_frame = frames.iter().any(|frame| {
+                let start = line_ranges.partition_point(|line| line.start < frame.start_sample);
+                let end = line_ranges.partition_point(|line| line.start < frame.end_sample);
+                let frame_lines = &line_ranges[start..end];
+                contiguous_scan_runs(frame_lines)
+                    .any(|run| run.len() >= MIN_SCAN_PROFILE_LINES && alternating_sync_present(samples, &frame_lines[run]))
+            });
             // A lone frame is fitted on its own bounds too. A picture range
             // measured over the whole file can land on a lead-in tone or be
-            // rejected beside long leaders.
-            if !frames.is_empty() {
+            // rejected beside long leaders. Keep the capped path when no
+            // detected frame has alternating sync pulses for the trial to restore.
+            if has_alternating_frame {
+                if line_ranges.len() > u32::MAX as usize / params.effective_width() {
+                    return Err(VoyagerError::Decoder(DecoderError::InvalidParams {
+                        reason: "Batch scan exceeds the supported PNG pixel count".to_string(),
+                    }));
+                }
                 return Ok(scan.decode_batch(samples, &line_ranges, &frames));
             }
+            line_ranges.truncate(PREVIEW_MAX_LINES);
         }
         Ok(scan.decode(preroll, samples, &line_ranges, measure))
     }
@@ -670,8 +679,9 @@ impl Scan<'_> {
         let width = self.params.effective_width();
         let mut levels = Vec::with_capacity(lines.len() * width);
         // Keep the whole-file track (including leaders) and the subsequent
-        // whole-image contrast stretch. Only the restoration fits restart at
-        // frame boundaries. Gaps have no picture from which to fit a trail.
+        // whole-image contrast stretch. Each frame and gap decodes separately
+        // with a DC-restore preroll; gaps have no picture from which to fit a
+        // trail.
         let mut next = 0;
         let mut append = |end: usize, picture: bool| {
             if next >= end {
@@ -976,13 +986,13 @@ fn median_phase_difference(raw: &[f32], lines: &[Range<usize>], phase: Range<usi
 /// and 0.847–0.919 on the slower one (156 source frames measured). Both
 /// porch windows precede the video, so they also identify a window or excerpt.
 fn has_fast_sync_decay(raw: &[f32], lines: &[Range<usize>]) -> bool {
-    let Some(run) = contiguous_scan_runs(lines).max_by_key(Range::len) else {
+    let Some(run) = contiguous_scan_runs(lines)
+        .filter(|run| run.len() >= MIN_SCAN_PROFILE_LINES && alternating_sync_present(raw, &lines[run.clone()]))
+        .max_by_key(Range::len)
+    else {
         return false;
     };
     let run = &lines[run];
-    if run.len() < MIN_SCAN_PROFILE_LINES || !alternating_sync_present(raw, run) {
-        return false;
-    }
     let pulse = median_phase_difference(raw, run, 960..980);
     let early = median_phase_difference(raw, run, 30..43);
     let late = median_phase_difference(raw, run, 57..69);
@@ -1022,7 +1032,7 @@ fn subtract_alternating_profile(levels: &mut [f32], width: usize) {
         a2 += a * a;
         b2 += b * b;
     }
-    if !cross.is_sign_positive() || cross * cross <= 0.85 * 0.85 * a2 * b2 {
+    if !(cross > 0.0 && cross * cross > 0.85 * 0.85 * a2 * b2) {
         return;
     }
 
@@ -2290,6 +2300,98 @@ mod tests {
 
     // Property-based tests using proptest
     #[cfg(test)]
+    #[test]
+    fn subtract_alternating_profile_ignores_nan_correlation() {
+        let width = 64;
+        let height = 80;
+        let mut levels = vec![0.25f32; width * height];
+        levels[width * 10 + 12] = f32::NAN;
+        let before = levels.clone();
+        subtract_alternating_profile(&mut levels, width);
+        for (a, b) in levels.iter().zip(&before) {
+            if b.is_nan() {
+                assert!(a.is_nan());
+            } else {
+                assert_eq!(a, b, "NaN correlation must not poison other samples");
+            }
+        }
+    }
+
+    #[test]
+    fn has_fast_sync_decay_ignores_longer_non_alternating_run() {
+        let period = 400usize;
+        let mut raw = Vec::new();
+        let mut lines = Vec::new();
+
+        // First: a long 120-line non-alternating run (identical sync pulses).
+        for _ in 0..120 {
+            let start = raw.len();
+            for x in 0..period {
+                raw.push(if x >= 384 { 0.8 } else { 0.0 });
+            }
+            lines.push(start..raw.len());
+        }
+        // Gap to break contiguity between runs.
+        raw.extend(std::iter::repeat_n(0.0, period * 4));
+
+        // Second: a shorter 70-line alternating fast-decay run (late/early = 0.80, early/pulse = 0.35).
+        for row in 0..70 {
+            let start = raw.len();
+            let sign = if row % 2 == 0 { 1.0f32 } else { -1.0f32 };
+            for x in 0..period {
+                let val = if (12..18).contains(&x) {
+                    sign * 0.35 // early porch (30..43 per mille)
+                } else if (22..28).contains(&x) {
+                    sign * 0.28 // late porch (57..69 per mille) -> 0.28/0.35 = 0.80
+                } else if (384..392).contains(&x) {
+                    sign * 1.0 // sync pulse (960..980 per mille) -> 0.35/1.0 = 0.35
+                } else {
+                    0.0
+                };
+                raw.push(val);
+            }
+            lines.push(start..raw.len());
+        }
+
+        assert!(
+            has_fast_sync_decay(&raw, &lines),
+            "longer non-alternating run must not mask a valid fast-decay alternating run"
+        );
+    }
+
+    #[test]
+    fn batch_trial_keeps_line_cap_without_alternating_syncs() {
+        let sample_rate = 48_000u32;
+        let period = 400usize;
+        let line_count = PREVIEW_MAX_LINES + 600;
+        let mut one_line = vec![0.0f32; period];
+        for sample in &mut one_line[0..12] {
+            *sample = 0.9;
+        }
+        for sample in &mut one_line[12..20] {
+            *sample = -0.7;
+        }
+        let mut samples = Vec::with_capacity(period * line_count);
+        for _ in 0..line_count {
+            samples.extend_from_slice(&one_line);
+        }
+        let params = DecoderParams {
+            mode: DecoderMode::Grayscale,
+            dc_restore: true,
+            sync_lock: true,
+            restoration_trial: RestorationTrial::Timing,
+            ..DecoderParams::default()
+        };
+        let decoded = SstvDecoder::new()
+            .decode_batch_levels(&samples, &params, sample_rate)
+            .expect("equal-pulse batch decodes");
+        let rows = decoded.levels.len() / params.effective_width();
+        assert_eq!(
+            rows, PREVIEW_MAX_LINES,
+            "recording without alternating sync pulses must keep the 16,384-line cap"
+        );
+    }
+
     mod proptests {
         use proptest::prelude::*;
 

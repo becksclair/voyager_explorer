@@ -12,7 +12,7 @@ use crate::analysis::{
     SegmentImagesParams, SignalStats, SpectrogramParams, SyncParams,
 };
 use crate::audio::{WavReader, WaveformChannel};
-use crate::catalog_render::{catalog_pictures, render_picture_with_options, CatalogRenderOptions};
+use crate::catalog_render::{catalog_pictures, has_complete_catalog_channel, render_picture_with_options, CatalogRenderOptions};
 use crate::pipeline::DecodingPipeline;
 use crate::sstv::{DecoderMode, DecoderParams, RestorationTrial};
 
@@ -709,6 +709,11 @@ fn export_catalog(
 ) -> Result<()> {
     use std::fs;
 
+    match fs::symlink_metadata(output) {
+        Ok(_) => anyhow::bail!("catalog destination already exists: {}", output.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let reader = WavReader::from_file(input)?;
     anyhow::ensure!(
         reader.has_distinct_stereo_channels(),
@@ -718,11 +723,6 @@ fn export_catalog(
         trial == RestorationTrial::Off || reader.sample_rate == 48_000,
         "catalog restoration trials require the calibrated 48 kHz rip"
     );
-    match fs::symlink_metadata(output) {
-        Ok(_) => anyhow::bail!("catalog destination already exists: {}", output.display()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -737,10 +737,12 @@ fn export_catalog(
     params.warn_if_centered_timing_unsupported(reader.sample_rate);
     for channel in [WaveformChannel::Left, WaveformChannel::Right] {
         let samples = reader.get_samples(channel);
-        let bounds: Vec<_> = find_image_bounds(samples, reader.sample_rate, &Default::default())
-            .into_iter()
-            .map(|b| b.start_sample..b.end_sample)
-            .collect();
+        let detected = find_image_bounds(samples, reader.sample_rate, &Default::default());
+        anyhow::ensure!(
+            has_complete_catalog_channel(&detected),
+            "{channel:?} channel does not contain 78 complete catalog frames"
+        );
+        let bounds: Vec<_> = detected.into_iter().map(|b| b.start_sample..b.end_sample).collect();
         for picture in catalog_pictures(channel) {
             let ranges = picture.ranges(&bounds).with_context(|| format!("{channel:?} channel"))?;
             let image = render_picture_with_options(samples, reader.sample_rate, &params, &ranges, options)
@@ -751,7 +753,19 @@ fn export_catalog(
                 .with_context(|| format!("writing {name}"))?;
         }
     }
-    renamore::rename_exclusive(staging.path(), output).with_context(|| format!("publishing catalog to {}", output.display()))?;
+    match renamore::rename_exclusive(staging.path(), output) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            match fs::symlink_metadata(output) {
+                Ok(_) => anyhow::bail!("catalog destination already exists: {}", output.display()),
+                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(meta_err) => return Err(meta_err.into()),
+            }
+            fs::rename(staging.path(), output).with_context(|| format!("publishing catalog to {}", output.display()))?;
+        }
+        Err(error) => return Err(error).with_context(|| format!("publishing catalog to {}", output.display())),
+    }
+    let _ = staging.keep();
     println!("Exported 116 catalog pictures to {}", output.display());
     Ok(())
 }
