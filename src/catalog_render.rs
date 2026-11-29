@@ -13,8 +13,10 @@ use crate::catalog::{channel_catalog, color_triplets, FRAMES_PER_CHANNEL};
 use crate::pipeline::{display_crop_cols, registration_lags};
 use crate::sstv::{normalize_levels, percentile_bounds, DecoderParams, SstvDecoder, DC_RESTORE_PREROLL_SECS};
 
-/// Whether segmented bounds cover a complete 78-frame catalog channel without
-/// truncated pictures (including cuts inside the opening or closing frame).
+/// Whether segmented bounds cover a 78-frame catalog channel: every frame has
+/// at least `MIN_WHOLE_PICTURE_ROWS` sync lines, and the opening and closing
+/// frames each hold a whole picture with start burst and trailing leader so
+/// files cut mid-picture at either end are rejected.
 pub fn has_complete_catalog_channel(samples: &[f32], sample_rate: u32, bounds: &[ImageBounds]) -> bool {
     if bounds.len() != FRAMES_PER_CHANNEL || bounds.iter().any(|b| b.line_count < MIN_WHOLE_PICTURE_ROWS) {
         return false;

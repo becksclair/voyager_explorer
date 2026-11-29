@@ -243,7 +243,7 @@ fn recover_picture_edges(
             };
         }
         if whole_samples.end > original.end + slop {
-            repaired.end = expanded.start + syncs[whole.end + TRAILING_LEADER_ROWS];
+            repaired.end = (expanded.start + syncs[whole.end + TRAILING_LEADER_ROWS] + period).min(right_limit);
         }
         if repaired.start < left_limit || repaired.end > right_limit {
             continue;

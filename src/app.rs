@@ -979,6 +979,9 @@ impl VoyagerApp {
             self.playback_start_time = Some(Instant::now());
             self.playback_start_position = position;
         }
+        if !self.catalog_active() {
+            self.decode_generation += 1;
+        }
         if !self.catalog_active() || self.image_key_at(position) != self.last_requested_image_start {
             self.decode_at_position(position);
         }

@@ -252,7 +252,7 @@ impl RowStats {
         // Rounded down, a line narrower than two blocks' worth of levels is
         // not averaged at all. An oversampled source cannot do without.
         let block = if oversampled {
-            width.div_ceil(ACTIVITY_BLOCKS_PER_LINE).max(1)
+            width.div_ceil(ACTIVITY_BLOCKS_PER_LINE).max(2)
         } else {
             (width / ACTIVITY_BLOCKS_PER_LINE).max(1)
         };
