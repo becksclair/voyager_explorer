@@ -24,21 +24,26 @@ pub fn run_batch_processing(args: BatchArgs) -> Result<()> {
     tracing::info!("DC restore: {}", args.dc_restore);
     tracing::info!("Centered timing requested: {}", args.centered_timing);
 
-    // Create output directory if it doesn't exist
-    fs::create_dir_all(&args.output_dir).context("Failed to create output directory")?;
+    // Capture inputs before creating the output or any missing parent directories.
+    let resolved_output_dir = fs::canonicalize(&args.output_dir).ok();
 
-    // Find files matching the pattern
+    // Find files matching the pattern. A broad pattern such as `dir/*` also
+    // matches `--output dir/out`, which is never an input.
     let paths: Vec<PathBuf> = glob::glob(&args.input_pattern)
         .context("Failed to read glob pattern")?
         .filter_map(|entry| entry.ok())
+        .filter(|path| resolved_output_dir.is_none() || fs::canonicalize(path).ok() != resolved_output_dir)
         .collect();
+
+    fs::create_dir_all(&args.output_dir).context("Failed to create output directory")?;
 
     if paths.is_empty() {
         tracing::warn!("No files found matching pattern: {}", args.input_pattern);
         return Ok(());
     }
 
-    tracing::info!("Found {} files to process", paths.len());
+    let total = paths.len();
+    tracing::info!("Found {total} files to process");
 
     let pipeline = DecodingPipeline::new();
     let params = DecoderParams {
@@ -48,16 +53,21 @@ pub fn run_batch_processing(args: BatchArgs) -> Result<()> {
         ..DecoderParams::default()
     };
 
+    let mut failed = 0;
     for path in paths {
         tracing::info!("Processing file: {:?}", path);
 
         match process_file(&path, &args.output_dir, &pipeline, &params) {
-            Ok(_) => tracing::info!("Successfully processed {:?}", path),
-            Err(e) => tracing::error!("Failed to process {:?}: {:#}", path, e),
+            Ok(()) => tracing::info!("Successfully processed {:?}", path),
+            Err(e) => {
+                failed += 1;
+                tracing::error!("Failed to process {:?}: {:#}", path, e);
+            }
         }
     }
 
-    tracing::info!("Batch processing complete");
+    anyhow::ensure!(failed < total, "All {total} matched inputs failed");
+    tracing::info!(succeeded = total - failed, failed, "Batch processing complete");
     Ok(())
 }
 
@@ -73,11 +83,6 @@ fn process_file(input_path: &Path, output_dir: &Path, pipeline: &DecodingPipelin
     let result = pipeline
         .process(samples, params, reader.sample_rate)
         .context("Failed to decode audio")?;
-
-    if result.pixels.is_empty() {
-        tracing::warn!("No image data decoded for {:?}", input_path);
-        return Ok(());
-    }
 
     // Convert to image
     let image_buffer = result.to_dynamic_image().context("Failed to convert pixel data to image")?;
@@ -137,6 +142,36 @@ mod tests {
         fs::write(&second, b"x").unwrap();
         let third = unique_output_path(dir.path(), stem);
         assert_eq!(third, dir.path().join("frame_2.png"));
+    }
+
+    #[test]
+    fn test_output_dir_matched_by_the_pattern_is_not_an_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let output_dir = dir.path().join("out");
+        fs::create_dir(&output_dir).unwrap();
+        run_batch_processing(BatchArgs {
+            input_pattern: format!("{}/*", glob::Pattern::escape(&dir.path().to_string_lossy())),
+            output_dir,
+            mode: DecoderMode::Grayscale,
+            dc_restore: true,
+            centered_timing: false,
+        })
+        .expect("an empty match is a successful no-op");
+    }
+
+    #[test]
+    fn creating_output_parents_does_not_add_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let output_dir = dir.path().join("new/out");
+        run_batch_processing(BatchArgs {
+            input_pattern: format!("{}/*", glob::Pattern::escape(&dir.path().to_string_lossy())),
+            output_dir: output_dir.clone(),
+            mode: DecoderMode::Grayscale,
+            dc_restore: true,
+            centered_timing: false,
+        })
+        .expect("creating new/out should not introduce a match for the input pattern");
+        assert!(output_dir.is_dir());
     }
 
     #[test]

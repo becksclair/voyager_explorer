@@ -281,3 +281,29 @@ fn test_parameter_variations() {
         "inversion should mirror brightness: {mean_normal:.1} + {mean_inverted:.1} != ~255"
     );
 }
+
+#[test]
+fn batch_exit_status_reflects_whether_any_matched_file_succeeded() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_dir = dir.path().join("out");
+    // Escaped so that a temp path holding glob metacharacters still matches.
+    let pattern = format!("{}/*.wav", glob::Pattern::escape(dir.path().to_str().unwrap()));
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_voyager_explorer"))
+            .args(["batch", "--input", &pattern, "--output"])
+            .arg(&output_dir)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run().status.success(), "an empty match is a successful no-op");
+    std::fs::write(dir.path().join("a-bad.wav"), b"invalid WAV").unwrap();
+    std::fs::write(dir.path().join("z-bad.wav"), b"invalid WAV").unwrap();
+    assert_eq!(run().status.code(), Some(1));
+    assert_eq!(std::fs::read_dir(&output_dir).unwrap().count(), 0);
+
+    let good = create_test_sstv_wav(48_000, 0.1);
+    std::fs::copy(good.path(), dir.path().join("good.wav")).unwrap();
+    assert!(run().status.success(), "a partial success should keep its output");
+    assert!(image::open(output_dir.join("good.png")).unwrap().height() > 0);
+}

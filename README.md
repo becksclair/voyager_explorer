@@ -29,7 +29,9 @@ slides — decoded from the real signal.
 - **Processes in batch**, writing decoded images to PNG, via CLI
   (`voyager_explorer batch --input "*.wav" --output out/`) or a UI
   queue with progress and cancellation; single-image PNG export from
-  the main UI.
+  the main UI. The CLI tries every matched input and exits with status 1
+  if all of them fail. A mixed batch keeps its successful PNGs and exits
+  with status 0. An empty match also exits with status 0.
 
 ## Getting started
 
