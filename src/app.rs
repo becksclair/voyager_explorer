@@ -142,7 +142,6 @@ pub struct VoyagerApp {
 
     // Audio data
     wav_reader: Option<WavReader>,
-    video_decoder: SstvDecoder,
     image_texture: Option<TextureHandle>,
     params: DecoderParams,
     preview_mode: PreviewMode,
@@ -160,6 +159,8 @@ pub struct VoyagerApp {
     /// take seconds on real Golden Record audio, so it must not block the UI;
     /// replacing the receiver cancels delivery from a stale scan.
     sync_scan_rx: Option<std::sync::mpsc::Receiver<Vec<usize>>>,
+    /// One outstanding Skip click, fulfilled by the current channel's marker scan.
+    pending_sync_skip: bool,
     /// Per-image sample ranges for the selected channel, found in the
     /// background on load/channel-switch. The preview decodes one whole image
     /// at a time from these, so a multi-image file shows a recognizable frame
@@ -249,7 +250,6 @@ impl Default for VoyagerApp {
         Self {
             config: config.clone(),
             wav_reader: None,
-            video_decoder: SstvDecoder::new(),
             image_texture: None,
             params,
             preview_mode: PreviewMode::Catalog,
@@ -259,6 +259,7 @@ impl Default for VoyagerApp {
             selected_channel: WaveformChannel::Left,
             sync_positions: Vec::new(),
             sync_scan_rx: None,
+            pending_sync_skip: false,
             image_bounds: Vec::new(),
             image_bounds_rx: None,
             catalog_pictures: Vec::new(),
@@ -478,6 +479,7 @@ impl VoyagerApp {
     /// real recordings, so it runs off the UI thread and the result is
     /// collected in `update()`.
     fn refresh_sync_positions(&mut self) {
+        self.pending_sync_skip = false;
         self.sync_positions.clear();
         self.sync_scan_rx = None;
 
@@ -507,6 +509,26 @@ impl VoyagerApp {
             let _ = tx.send(positions);
         });
         self.sync_scan_rx = Some(rx);
+    }
+
+    fn poll_sync_positions(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.sync_scan_rx else { return };
+        match rx.try_recv() {
+            Ok(positions) => {
+                self.sync_positions = positions;
+                self.sync_scan_rx = None;
+                if std::mem::take(&mut self.pending_sync_skip) {
+                    self.seek_to_next_sync();
+                }
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(200)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                tracing::warn!("Sync scan thread exited without a result");
+                self.sync_scan_rx = None;
+                self.pending_sync_skip = false;
+            }
+        }
     }
 
     /// Find per-image sample ranges for the selected channel on a background
@@ -819,6 +841,7 @@ impl VoyagerApp {
     }
 
     fn stop_playback(&mut self) {
+        self.pending_sync_skip = false;
         #[cfg(feature = "audio_playback")]
         {
             // Stop and drop the audio sink
@@ -943,6 +966,7 @@ impl VoyagerApp {
     }
 
     fn seek_to_position(&mut self, position: usize) {
+        self.pending_sync_skip = false;
         self.current_position_samples = position;
         #[cfg(feature = "audio_playback")]
         self.restart_audio_from_current_position();
@@ -958,49 +982,23 @@ impl VoyagerApp {
     }
 
     fn seek_to_next_sync(&mut self) {
-        if let Some(reader) = &self.wav_reader {
-            let samples = reader.get_samples(self.selected_channel);
+        let Some(reader) = &self.wav_reader else { return };
+        if self.sync_scan_rx.is_some() {
+            self.pending_sync_skip = true;
+            tracing::info!("Skip requested while finding sync markers");
+            return;
+        }
 
-            if samples.is_empty() {
-                tracing::warn!("No samples available for sync detection");
-                return;
-            }
-
-            // Ensure current position is within bounds
-            if self.current_position_samples >= samples.len() {
-                tracing::warn!(
-                    position = self.current_position_samples,
-                    samples_len = samples.len(),
-                    "Current position out of bounds, resetting to start"
-                );
-                self.current_position_samples = 0;
-            }
-
-            // Prefer the cached sync markers (the same ones drawn on the
-            // waveform) so the jump matches what the user sees and costs
-            // nothing; fall back to a live scan only while the background
-            // marker scan hasn't finished yet.
-            let min_jump = self.current_position_samples + (reader.sample_rate as usize / 100); // skip the marker we're on
-            let next_sync = self.sync_positions.iter().copied().find(|&p| p > min_jump).or_else(|| {
-                self.video_decoder
-                    .find_next_tone_region(samples, self.current_position_samples, reader.sample_rate)
-            });
-
-            if let Some(sync_position) = next_sync {
-                // Validate sync position
-                if sync_position < samples.len() {
-                    tracing::info!(sync_position, "Seeking to next sync");
-                    self.seek_to_position(sync_position);
-                } else {
-                    tracing::warn!(
-                        sync_position = sync_position,
-                        samples_len = samples.len(),
-                        "Sync position out of bounds, ignoring"
-                    );
-                }
-            } else {
-                tracing::info!("No more sync signals found");
-            }
+        // Keep the existing 10 ms clearance around the current marker.
+        let min_jump = self
+            .current_position_samples
+            .saturating_add(reader.sample_rate as usize / 100);
+        let next = self.sync_positions.partition_point(|&p| p <= min_jump);
+        if let Some(&sync_position) = self.sync_positions.get(next) {
+            tracing::info!(sync_position, "Seeking to next sync");
+            self.seek_to_position(sync_position);
+        } else {
+            tracing::info!("No more sync signals found");
         }
     }
 
@@ -1153,25 +1151,6 @@ impl eframe::App for VoyagerApp {
         }
         self.frame_start = Some(Instant::now());
 
-        // Collect the background sync scan result, if one is in flight
-        if let Some(rx) = &self.sync_scan_rx {
-            match rx.try_recv() {
-                Ok(positions) => {
-                    self.sync_positions = positions;
-                    self.sync_scan_rx = None;
-                    ctx.request_repaint();
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    // Keep polling at a low rate while the scan runs
-                    ctx.request_repaint_after(Duration::from_millis(200));
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    tracing::warn!("Sync scan thread exited without a result");
-                    self.sync_scan_rx = None;
-                }
-            }
-        }
-
         self.poll_image_bounds(ctx);
 
         // Poll for decode results from background worker (non-blocking)
@@ -1309,6 +1288,9 @@ impl eframe::App for VoyagerApp {
             }
         }
 
+        // Resolve a queued Skip against this frame's up-to-date playhead.
+        self.poll_sync_positions(ctx);
+
         // Request continuous repaints during playback for position updates
         if self.audio_state.is_playing() {
             ctx.request_repaint();
@@ -1356,6 +1338,7 @@ impl eframe::App for VoyagerApp {
                     ui,
                     self.audio_state.is_playing(),
                     self.wav_reader.is_some(),
+                    self.pending_sync_skip,
                     current_secs,
                     total_secs,
                 ) {
@@ -1780,6 +1763,73 @@ mod tests {
             ..VoyagerApp::default()
         };
         (app, tx)
+    }
+
+    #[test]
+    fn skip_during_marker_scan_uses_the_latest_playhead_once() {
+        let ctx = egui::Context::default();
+        let (mut app, _bounds) = scanning_stereo();
+        let (markers, rx) = std::sync::mpsc::channel();
+        app.sync_scan_rx = Some(rx);
+        app.sync_positions.clear();
+        app.seek_to_next_sync();
+        app.poll_sync_positions(&ctx);
+        assert!(app.pending_sync_skip);
+        assert_eq!(app.current_position_samples, 0);
+        assert!(app.pending_full_frame.is_none());
+
+        // Playback advances while the worker is scanning. Skip the marker
+        // already passed and one within the 10 ms clearance at 8 kHz.
+        app.current_position_samples = 1_000;
+        markers.send(vec![900, 1_080, 2_000, 3_000]).unwrap();
+        app.poll_sync_positions(&ctx);
+        assert_eq!(app.current_position_samples, 2_000);
+        assert!(!app.pending_sync_skip);
+        assert!(app.pending_full_frame.is_some());
+        app.poll_sync_positions(&ctx);
+        assert_eq!(app.current_position_samples, 2_000);
+        app.seek_to_next_sync();
+        app.seek_to_next_sync();
+        assert_eq!(app.current_position_samples, 3_000);
+    }
+
+    #[test]
+    fn stop_or_manual_seek_cancels_a_pending_sync_skip() {
+        for stop in [false, true] {
+            let (mut app, _bounds) = scanning_stereo();
+            let (markers, rx) = std::sync::mpsc::channel();
+            app.sync_scan_rx = Some(rx);
+            app.seek_to_next_sync();
+            if stop {
+                app.stop_and_rewind();
+            } else {
+                app.seek_to_position(512);
+            }
+            markers.send(vec![2_000]).unwrap();
+            app.poll_sync_positions(&egui::Context::default());
+            assert!(!app.pending_sync_skip);
+            assert_eq!(app.current_position_samples, if stop { 0 } else { 512 });
+        }
+    }
+
+    #[test]
+    fn empty_or_disconnected_marker_scan_releases_the_skip_button() {
+        for disconnected in [false, true] {
+            let (mut app, _bounds) = scanning_stereo();
+            let (markers, rx) = std::sync::mpsc::channel();
+            app.sync_positions.clear();
+            app.sync_scan_rx = Some(rx);
+            app.seek_to_next_sync();
+            if !disconnected {
+                markers.send(vec![]).unwrap();
+            }
+            drop(markers);
+            app.poll_sync_positions(&egui::Context::default());
+            assert!(!app.pending_sync_skip);
+            assert!(app.sync_scan_rx.is_none());
+            assert!(app.pending_full_frame.is_none());
+            assert_eq!(app.current_position_samples, 0);
+        }
     }
 
     #[test]

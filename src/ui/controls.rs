@@ -22,6 +22,7 @@ impl ControlsPanel {
         ui: &mut egui::Ui,
         is_playing: bool,
         has_audio: bool,
+        pending_sync_skip: bool,
         current_secs: f64,
         total_secs: f64,
     ) -> Option<ControlAction> {
@@ -58,8 +59,16 @@ impl ControlsPanel {
 
             ui.separator();
 
-            let skip_text = egui::RichText::new("⏭ Skip to Next Sync").color(theme::AMBER);
-            if ui.add_enabled(has_audio, egui::Button::new(skip_text)).clicked() {
+            let skip_label = if pending_sync_skip {
+                "Finding next sync…"
+            } else {
+                "⏭ Skip to Next Sync"
+            };
+            let skip_text = egui::RichText::new(skip_label).color(theme::AMBER);
+            if ui
+                .add_enabled(has_audio && !pending_sync_skip, egui::Button::new(skip_text))
+                .clicked()
+            {
                 action = Some(ControlAction::SeekToNextSync);
             }
         });
