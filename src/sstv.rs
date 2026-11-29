@@ -10,6 +10,7 @@ use realfft::{RealFftPlanner, RealToComplex};
 
 use crate::analysis::picture::find_picture_rows_resampled;
 use crate::analysis::sync::{interval_summary, track_line_syncs, SyncParams};
+use crate::analysis::{find_image_bounds, SegmentImagesParams};
 use crate::error::{DecoderError, Result, VoyagerError};
 
 /// Calibration tone frequency in Hz. Long ~1200 Hz tone regions precede image
@@ -30,6 +31,7 @@ const DC_RESTORE_LEAK_HZ: f64 = 20.0;
 /// corner preserves more of the flat fields in the Golden Record pictures.
 const BLANKING_LEAK_HZ: f64 = 10.0;
 const MIN_SCAN_PROFILE_LINES: usize = 64;
+const PREVIEW_MAX_LINES: usize = 16_384; // GPU texture limit
 /// Pre-roll duration (seconds) fed into [`restore_dc_with_preroll`] before a
 /// windowed slice so the 10 Hz leak transient settles before the first line.
 pub const DC_RESTORE_PREROLL_SECS: f64 = 0.2;
@@ -54,6 +56,74 @@ pub struct DecodedLevels {
     pub levels: Vec<f32>,
     pub sync_locked: bool,
     pub picture_rows: Option<Range<usize>>,
+}
+
+impl DecodedLevels {
+    pub(crate) fn into_frame(self, params: &DecoderParams) -> DecodedFrame {
+        let DecodedLevels {
+            levels,
+            sync_locked,
+            picture_rows,
+        } = self;
+        let width = params.effective_width();
+        let lines_decoded = levels.len() / width;
+
+        // --- Normalization ---
+        // Percentile contrast stretch is robust to sync-spike outliers.
+        let (lo, hi) = percentile_bounds(&levels, 0.01, 0.99);
+        let mut image = normalize_levels(&levels, lo, hi, params.invert, params.gamma);
+
+        // Post-process for PseudoColor mode
+        if params.mode == DecoderMode::PseudoColor {
+            // Group 3 lines (R, G, B) into one color line
+            // Current image buffer contains grayscale pixels (0 or 255)
+            // We need to transform this into RGB pixels
+            // Format: [R, G, B, R, G, B, ...]
+
+            let num_pixels = image.len();
+            let num_lines = num_pixels / width;
+            let num_color_lines = num_lines / 3;
+
+            // Warn if we're discarding incomplete color lines (not divisible by 3)
+            if !num_lines.is_multiple_of(3) {
+                tracing::warn!(
+                    num_lines,
+                    discarded_lines = num_lines % 3,
+                    "PseudoColor: incomplete color lines detected, truncating to {} complete color lines",
+                    num_color_lines
+                );
+            }
+
+            let mut color_image = Vec::with_capacity(num_color_lines * width * 3);
+
+            for line_idx in 0..num_color_lines {
+                let r_start = (line_idx * 3) * width;
+                let g_start = (line_idx * 3 + 1) * width;
+                let b_start = (line_idx * 3 + 2) * width;
+
+                for x in 0..width {
+                    let r = image[r_start + x];
+                    let g = image[g_start + x];
+                    let b = image[b_start + x];
+
+                    color_image.push(r);
+                    color_image.push(g);
+                    color_image.push(b);
+                }
+            }
+
+            // Replace image with color image
+            image = color_image;
+        }
+
+        tracing::debug!(lines_decoded, pixels = image.len(), "Decode operation completed");
+
+        DecodedFrame {
+            pixels: image,
+            sync_locked,
+            picture_rows,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +238,13 @@ impl Default for DecoderParams {
 
 #[derive(Default)]
 pub struct SstvDecoder;
+
+#[derive(PartialEq, Eq)]
+enum DecodeRequest {
+    Levels,
+    Frame,
+    Batch,
+}
 
 impl SstvDecoder {
     pub fn new() -> Self {
@@ -363,69 +440,9 @@ impl SstvDecoder {
         params: &DecoderParams,
         sample_rate: u32,
     ) -> Result<DecodedFrame> {
-        let DecodedLevels {
-            levels,
-            sync_locked,
-            picture_rows,
-        } = self.decode_levels_with_metadata(preroll, samples, params, sample_rate)?;
-        let width = params.effective_width();
-        let lines_decoded = levels.len() / width;
-
-        // --- Normalization ---
-        // Percentile contrast stretch is robust to sync-spike outliers.
-        let (lo, hi) = percentile_bounds(&levels, 0.01, 0.99);
-        let mut image = normalize_levels(&levels, lo, hi, params.invert, params.gamma);
-
-        // Post-process for PseudoColor mode
-        if params.mode == DecoderMode::PseudoColor {
-            // Group 3 lines (R, G, B) into one color line
-            // Current image buffer contains grayscale pixels (0 or 255)
-            // We need to transform this into RGB pixels
-            // Format: [R, G, B, R, G, B, ...]
-
-            let num_pixels = image.len();
-            let num_lines = num_pixels / width;
-            let num_color_lines = num_lines / 3;
-
-            // Warn if we're discarding incomplete color lines (not divisible by 3)
-            if !num_lines.is_multiple_of(3) {
-                tracing::warn!(
-                    num_lines,
-                    discarded_lines = num_lines % 3,
-                    "PseudoColor: incomplete color lines detected, truncating to {} complete color lines",
-                    num_color_lines
-                );
-            }
-
-            let mut color_image = Vec::with_capacity(num_color_lines * width * 3);
-
-            for line_idx in 0..num_color_lines {
-                let r_start = (line_idx * 3) * width;
-                let g_start = (line_idx * 3 + 1) * width;
-                let b_start = (line_idx * 3 + 2) * width;
-
-                for x in 0..width {
-                    let r = image[r_start + x];
-                    let g = image[g_start + x];
-                    let b = image[b_start + x];
-
-                    color_image.push(r);
-                    color_image.push(g);
-                    color_image.push(b);
-                }
-            }
-
-            // Replace image with color image
-            image = color_image;
-        }
-
-        tracing::debug!(lines_decoded, pixels = image.len(), "Decode operation completed");
-
-        Ok(DecodedFrame {
-            pixels: image,
-            sync_locked,
-            picture_rows,
-        })
+        Ok(self
+            .decode_levels_with_metadata(preroll, samples, params, sample_rate)?
+            .into_frame(params))
     }
 
     /// Decode to raw per-pixel luminance levels (row-major, `width` per
@@ -434,7 +451,7 @@ impl SstvDecoder {
     /// where stretching each frame by its own bounds would skew the color
     /// balance.
     pub fn decode_levels(&self, samples: &[f32], params: &DecoderParams, sample_rate: u32) -> Result<Vec<f32>> {
-        self.decode_levels_inner(&[], samples, params, sample_rate, false)
+        self.decode_levels_inner(&[], samples, params, sample_rate, DecodeRequest::Levels)
             .map(|decoded| decoded.levels)
     }
 
@@ -447,7 +464,7 @@ impl SstvDecoder {
         params: &DecoderParams,
         sample_rate: u32,
     ) -> Result<Vec<f32>> {
-        self.decode_levels_inner(preroll, samples, params, sample_rate, false)
+        self.decode_levels_inner(preroll, samples, params, sample_rate, DecodeRequest::Levels)
             .map(|decoded| decoded.levels)
     }
 
@@ -461,7 +478,14 @@ impl SstvDecoder {
         params: &DecoderParams,
         sample_rate: u32,
     ) -> Result<DecodedLevels> {
-        self.decode_levels_inner(preroll, samples, params, sample_rate, true)
+        self.decode_levels_inner(preroll, samples, params, sample_rate, DecodeRequest::Frame)
+    }
+
+    /// Raw levels for a whole-file batch. Eligible restoration trials use the full
+    /// scan track and fit each detected frame separately. A multi-frame raster
+    /// has no single display crop.
+    pub fn decode_batch_levels(&self, samples: &[f32], params: &DecoderParams, sample_rate: u32) -> Result<DecodedLevels> {
+        self.decode_levels_inner(&[], samples, params, sample_rate, DecodeRequest::Batch)
     }
 
     fn decode_levels_inner(
@@ -470,7 +494,7 @@ impl SstvDecoder {
         samples: &[f32],
         params: &DecoderParams,
         sample_rate: u32,
-        detect_picture_rows: bool,
+        request: DecodeRequest,
     ) -> Result<DecodedLevels> {
         // Validate parameters
         if !(1.0..=100.0).contains(&params.line_duration_ms) {
@@ -510,8 +534,10 @@ impl SstvDecoder {
             }));
         }
 
-        let width = params.effective_width();
-        let max_lines = 16_384; // GPU texture limit
+        let batch_trial = request == DecodeRequest::Batch
+            && params.restoration_trial != RestorationTrial::Off
+            && params.supports_centered_timing(sample_rate);
+        let max_lines = if batch_trial { usize::MAX } else { PREVIEW_MAX_LINES };
 
         // --- Line segmentation ---
         // Sync-locked when the detector finds a consistent line cadence;
@@ -521,111 +547,38 @@ impl SstvDecoder {
         // perturb spike/dip thresholds.
         let (line_ranges, sync_locked) = self.segment_lines(samples, params, sample_rate, samples_per_line, max_lines);
 
-        let resample_ranges = |src: &[f32], base: usize, positions: Option<&[f32]>| {
-            let mut out = Vec::with_capacity(width * line_ranges.len());
-            for range in &line_ranges {
-                resample_line(&src[range.start - base..range.end - base], width, positions, &mut out);
-            }
-            out
-        };
-
-        // --- DC restoration & per-line level extraction ---
-        // Compensate AC-coupling droop on the continuous waveform before line
-        // slicing so filter state carries smoothly across scan-line boundaries.
-        // Picture-row detection measures the raw (un-restored) levels so the
-        // inverse filter's low-frequency boost cannot raise leader activity
-        // above the noise floor.
-        let want_picture_rows = detect_picture_rows && sync_locked && params.mode == DecoderMode::Grayscale;
-        let trial = if sync_locked && params.supports_centered_timing(sample_rate) {
-            params.restoration_trial
-        } else {
-            RestorationTrial::Off
-        };
-        let (levels, picture_rows) = if params.dc_restore {
-            // The trials anchor on the picture, so they measure it for every
-            // caller. It is returned only to the callers that asked.
-            let picture_rows = if want_picture_rows || trial != RestorationTrial::Off {
-                let raw_levels = resample_ranges(samples, 0, None);
-                find_picture_rows_resampled(&raw_levels, width, samples_per_line)
-            } else {
-                None
-            };
-            // Lines are read back only up to the last one decoded, and a
-            // whole-file decode stops at `max_lines`, well short of the buffer.
-            let decoded_end = line_ranges.last().map_or(0, |range| range.end);
-            let use_blanking = sync_locked && params.mode == DecoderMode::Grayscale;
-            let remaster_scan = use_blanking && sample_rate == 48_000;
-            let fast_sync_decay = remaster_scan && has_fast_sync_decay(samples, &line_ranges);
-            let leak_hz = if use_blanking { BLANKING_LEAK_HZ } else { DC_RESTORE_LEAK_HZ };
-            let warmup_scale = BLANKING_LEAK_HZ / leak_hz;
-            let min_preroll = (DC_RESTORE_MIN_PREROLL_SECS * warmup_scale * sample_rate as f64) as usize;
-            let restore = |warmup, repeats, signal| {
-                restore_dc_with_repeated_warmup(warmup, repeats, signal, sample_rate, leak_hz, fast_sync_decay)
-            };
-            let (mut restored, base) = if preroll.len() >= min_preroll.max(1) {
-                (restore(preroll, 1, &samples[..decoded_end]), 0)
-            } else if line_ranges.len() >= 2 && line_ranges[1].start == line_ranges[0].end {
-                // No usable pre-roll: warm up on two contiguous opening lines
-                // (the sync pulse width alternates on successive lines)
-                // repeated across `DC_RESTORE_PREROLL_SECS`.
-                let base = line_ranges[0].start;
-                let pair = &samples[base..line_ranges[1].end];
-                let repeats = if pair.is_empty() {
-                    0
-                } else {
-                    ((DC_RESTORE_PREROLL_SECS * warmup_scale * sample_rate as f64) / pair.len() as f64)
-                        .ceil()
-                        .clamp(1.0, 16.0) as usize
-                };
-                (restore(pair, repeats, &samples[base..decoded_end]), base)
-            } else {
-                // No pair to warm up on either: whatever pre-roll there is
-                // still beats starting from rest.
-                (restore(preroll, usize::from(!preroll.is_empty()), &samples[..decoded_end]), 0)
-            };
-            if use_blanking {
-                reference_to_blanking(&mut restored, &line_ranges, base);
-            }
-            let positions = (params.centered_timing && sync_locked && params.supports_centered_timing(sample_rate))
-                .then(|| CENTERED_TIMING_POSITIONS.as_slice());
-            let mut levels = if trial != RestorationTrial::Off {
-                fractional::resample(
-                    samples,
-                    &restored,
-                    base,
-                    &line_ranges,
-                    width,
-                    positions,
-                    picture_rows.as_ref(),
-                )
-            } else {
-                resample_ranges(&restored, base, positions)
-            };
-            if remaster_scan {
-                suppress_scan_residue(
-                    samples,
-                    &line_ranges,
-                    &mut levels,
-                    width,
-                    trial,
-                    picture_rows.as_ref(),
-                    fast_sync_decay,
-                );
-            }
-            (levels, picture_rows.filter(|_| want_picture_rows))
-        } else {
-            let levels = resample_ranges(samples, 0, None);
-            let picture_rows = want_picture_rows
-                .then(|| find_picture_rows_resampled(&levels, width, samples_per_line))
-                .flatten();
-            (levels, picture_rows)
-        };
-
-        Ok(DecodedLevels {
-            levels,
+        if batch_trial && line_ranges.len() > u32::MAX as usize / params.effective_width() {
+            return Err(VoyagerError::Decoder(DecoderError::InvalidParams {
+                reason: "Batch scan exceeds the supported PNG pixel count".to_string(),
+            }));
+        }
+        let scan = Scan {
+            params,
+            sample_rate,
+            samples_per_line,
             sync_locked,
-            picture_rows,
-        })
+        };
+        let measure = sync_locked
+            && params.mode == DecoderMode::Grayscale
+            && (request != DecodeRequest::Levels
+                || (params.restoration_trial != RestorationTrial::Off && params.supports_centered_timing(sample_rate)));
+        if batch_trial && sync_locked {
+            let settings = SegmentImagesParams {
+                sync: SyncParams {
+                    expected_line_ms: params.line_duration_ms,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let frames = find_image_bounds(samples, sample_rate, &settings);
+            // A lone frame is fitted on its own bounds too. A picture range
+            // measured over the whole file can land on a lead-in tone or be
+            // rejected beside long leaders.
+            if !frames.is_empty() {
+                return Ok(scan.decode_batch(samples, &line_ranges, &frames));
+            }
+        }
+        Ok(scan.decode(preroll, samples, &line_ranges, measure))
     }
 
     /// Segment samples into per-line ranges. Prefers sync-locked boundaries;
@@ -697,11 +650,159 @@ impl SstvDecoder {
 
         let mut ranges = Vec::new();
         let mut i = 0;
-        while i + samples_per_line <= samples.len() && ranges.len() < max_lines {
+        while i + samples_per_line <= samples.len() && ranges.len() < max_lines.min(PREVIEW_MAX_LINES) {
             ranges.push(i..i + samples_per_line);
             i += samples_per_line;
         }
         (ranges, false)
+    }
+}
+
+struct Scan<'a> {
+    params: &'a DecoderParams,
+    sample_rate: u32,
+    samples_per_line: usize,
+    sync_locked: bool,
+}
+
+impl Scan<'_> {
+    fn decode_batch(&self, samples: &[f32], lines: &[Range<usize>], frames: &[crate::analysis::ImageBounds]) -> DecodedLevels {
+        let width = self.params.effective_width();
+        let mut levels = Vec::with_capacity(lines.len() * width);
+        // Keep the whole-file track (including leaders) and the subsequent
+        // whole-image contrast stretch. Only the restoration fits restart at
+        // frame boundaries. Gaps have no picture from which to fit a trail.
+        let mut next = 0;
+        let mut append = |end: usize, picture: bool| {
+            if next >= end {
+                return;
+            }
+            let group = &lines[next..end];
+            let start = if next == 0 { 0 } else { group[0].start };
+            let stop = group[group.len() - 1].end;
+            let local: Vec<_> = group.iter().map(|r| r.start - start..r.end - start).collect();
+            let warmup = (DC_RESTORE_PREROLL_SECS * f64::from(self.sample_rate)) as usize;
+            let preroll = &samples[start.saturating_sub(warmup)..start];
+            let decoded = self.decode(preroll, &samples[start..stop], &local, picture);
+            levels.extend(decoded.levels);
+            next = end;
+        };
+        for frame in frames {
+            append(lines.partition_point(|line| line.start < frame.start_sample), false);
+            append(lines.partition_point(|line| line.start < frame.end_sample), true);
+        }
+        append(lines.len(), false);
+        DecodedLevels {
+            levels,
+            sync_locked: true,
+            picture_rows: None,
+        }
+    }
+
+    fn decode(&self, preroll: &[f32], samples: &[f32], line_ranges: &[Range<usize>], want_picture_rows: bool) -> DecodedLevels {
+        let Self {
+            params,
+            sample_rate,
+            samples_per_line,
+            sync_locked,
+        } = *self;
+        let width = params.effective_width();
+        let resample_ranges = |src: &[f32], base: usize, positions: Option<&[f32]>| {
+            let mut out = Vec::with_capacity(width * line_ranges.len());
+            for range in line_ranges {
+                resample_line(&src[range.start - base..range.end - base], width, positions, &mut out);
+            }
+            out
+        };
+
+        // --- DC restoration & per-line level extraction ---
+        // Compensate AC-coupling droop on the continuous waveform before line
+        // slicing so filter state carries smoothly across scan-line boundaries.
+        // Picture-row detection measures the raw (un-restored) levels so the
+        // inverse filter's low-frequency boost cannot raise leader activity
+        // above the noise floor.
+        let trial = if sync_locked && params.supports_centered_timing(sample_rate) {
+            params.restoration_trial
+        } else {
+            RestorationTrial::Off
+        };
+        let (levels, picture_rows) = if params.dc_restore {
+            // The trials anchor on the picture, so the caller also asks for it
+            // when one is active. A batch gap has no picture to measure.
+            let picture_rows = if want_picture_rows {
+                let raw_levels = resample_ranges(samples, 0, None);
+                find_picture_rows_resampled(&raw_levels, width, samples_per_line)
+            } else {
+                None
+            };
+            // Lines are read back only up to the last one decoded, and a capped
+            // whole-file decode stops at `max_lines`, well short of the buffer.
+            let decoded_end = line_ranges.last().map_or(0, |range| range.end);
+            let use_blanking = sync_locked && params.mode == DecoderMode::Grayscale;
+            let remaster_scan = use_blanking && sample_rate == 48_000;
+            let fast_sync_decay = remaster_scan && has_fast_sync_decay(samples, line_ranges);
+            let leak_hz = if use_blanking { BLANKING_LEAK_HZ } else { DC_RESTORE_LEAK_HZ };
+            let warmup_scale = BLANKING_LEAK_HZ / leak_hz;
+            let min_preroll = (DC_RESTORE_MIN_PREROLL_SECS * warmup_scale * sample_rate as f64) as usize;
+            let restore = |warmup, repeats, signal| {
+                restore_dc_with_repeated_warmup(warmup, repeats, signal, sample_rate, leak_hz, fast_sync_decay)
+            };
+            let (mut restored, base) = if preroll.len() >= min_preroll.max(1) {
+                (restore(preroll, 1, &samples[..decoded_end]), 0)
+            } else if line_ranges.len() >= 2 && line_ranges[1].start == line_ranges[0].end {
+                // No usable pre-roll: warm up on two contiguous opening lines
+                // (the sync pulse width alternates on successive lines)
+                // repeated across `DC_RESTORE_PREROLL_SECS`.
+                let base = line_ranges[0].start;
+                let pair = &samples[base..line_ranges[1].end];
+                let repeats = if pair.is_empty() {
+                    0
+                } else {
+                    ((DC_RESTORE_PREROLL_SECS * warmup_scale * sample_rate as f64) / pair.len() as f64)
+                        .ceil()
+                        .clamp(1.0, 16.0) as usize
+                };
+                (restore(pair, repeats, &samples[base..decoded_end]), base)
+            } else {
+                // No pair to warm up on either: whatever pre-roll there is
+                // still beats starting from rest.
+                (restore(preroll, usize::from(!preroll.is_empty()), &samples[..decoded_end]), 0)
+            };
+            if use_blanking {
+                reference_to_blanking(&mut restored, line_ranges, base);
+            }
+            let positions = (params.centered_timing && sync_locked && params.supports_centered_timing(sample_rate))
+                .then(|| CENTERED_TIMING_POSITIONS.as_slice());
+            let mut levels = if trial != RestorationTrial::Off {
+                fractional::resample(samples, &restored, base, line_ranges, width, positions, picture_rows.as_ref())
+            } else {
+                resample_ranges(&restored, base, positions)
+            };
+            if remaster_scan {
+                suppress_scan_residue(
+                    samples,
+                    line_ranges,
+                    &mut levels,
+                    width,
+                    trial,
+                    picture_rows.as_ref(),
+                    fast_sync_decay,
+                );
+            }
+            (levels, picture_rows)
+        } else {
+            let levels = resample_ranges(samples, 0, None);
+            let picture_rows = want_picture_rows
+                .then(|| find_picture_rows_resampled(&levels, width, samples_per_line))
+                .flatten();
+            (levels, picture_rows)
+        };
+
+        DecodedLevels {
+            levels,
+            sync_locked,
+            picture_rows,
+        }
     }
 }
 
@@ -1736,6 +1837,73 @@ mod tests {
                 assert_eq!(decode(&audio, &requested).levels, decode(&audio, &unsupported).levels);
             }
         }
+    }
+
+    // One sync-locked run of calibrated 48 kHz lines, then three silent line
+    // periods. Rows in `picture` carry video and the rest are leader.
+    fn push_scan_run(audio: &mut Vec<f32>, rows: usize, picture: Range<usize>, seed: usize) {
+        const PERIOD: usize = 400;
+        for row in 0..rows {
+            let parity = (row % 2) as f32;
+            let mut line = [0.0; PERIOD];
+            line[..8].fill(1.0);
+            line[8..12].fill(-0.8);
+            // Alternating pulse and porch with the calibrated decay ratio.
+            line[8 + 11..8 + 19].fill(0.06 * parity);
+            line[8 + 380..8 + 392].fill(0.20 * parity);
+            for (x, v) in line[45..355].iter_mut().enumerate() {
+                let contrast = if picture.contains(&row) { 0.2 } else { 0.0001 };
+                *v = contrast * ((x + 3 * row + seed) % 101) as f32 / 100.0;
+            }
+            audio.extend(line);
+        }
+        audio.extend([0.0; 3 * PERIOD]);
+    }
+
+    fn decode_batch_trial(audio: &[f32], restoration_trial: RestorationTrial) -> DecodedLevels {
+        let params = DecoderParams {
+            restoration_trial,
+            ..DecoderParams::default()
+        };
+        SstvDecoder::new().decode_batch_levels(audio, &params, 48_000).unwrap()
+    }
+
+    fn video_differs(a: &DecodedLevels, b: &DecodedLevels, row: usize) -> bool {
+        let width = VOYAGER_SCAN_WIDTH as usize;
+        let video = row * width + 40..row * width + 384;
+        a.levels[video.clone()] != b.levels[video]
+    }
+
+    #[test]
+    fn batch_fits_trails_to_both_pictures_across_a_gap() {
+        const ROWS: usize = 256;
+        let mut audio = Vec::new();
+        for frame in 0..2 {
+            push_scan_run(&mut audio, ROWS, 10..ROWS - 10, frame);
+        }
+        let baseline = decode_batch_trial(&audio, RestorationTrial::Brightness);
+        let trails = decode_batch_trial(&audio, RestorationTrial::Trails);
+        assert!(trails.sync_locked && trails.picture_rows.is_none());
+        assert_eq!(baseline.levels.len(), trails.levels.len());
+        for row in [ROWS / 2, ROWS + ROWS / 2] {
+            assert!(video_differs(&baseline, &trails, row), "row {row}");
+        }
+    }
+
+    #[test]
+    fn batch_fits_trails_to_a_single_picture_beside_long_leaders() {
+        const ROWS: usize = 256;
+        let mut audio = Vec::new();
+        push_scan_run(&mut audio, ROWS, 10..ROWS - 10, 0);
+        // Leader runs too short to be frames. They outnumber the picture's
+        // rows 4:1, so one picture range measured over the whole file is rejected.
+        for _ in 0..6 {
+            push_scan_run(&mut audio, 180, 0..0, 0);
+        }
+        let baseline = decode_batch_trial(&audio, RestorationTrial::Brightness);
+        let trails = decode_batch_trial(&audio, RestorationTrial::Trails);
+        assert_eq!(baseline.levels.len(), trails.levels.len());
+        assert!(video_differs(&baseline, &trails, ROWS / 2));
     }
 
     // ---- percentile_bounds: robustness to non-finite values ----

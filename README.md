@@ -114,11 +114,14 @@ model of how bright regions affect the rest of a scan. It preserves the mean
 levels of both blank intervals and limits each trace’s adjustment to 1% of
 the picture span. The trail model requires detected picture bounds.
 
-Use Catalog for a full recording. Whole-file batch and preview windows can
-contain several pictures in one decode. In that case the decoder identifies
-one picture range. Other runs use their own mean for fractional timing and
-their own contrast for brightness, and only the detected picture receives
-the trails correction.
+For a whole-file batch, open the desktop Batch panel and select a trial in
+the decoder settings or pass `batch --trial trails --input recording.wav --output out`.
+On a supported scan, batch trials process the full track. A batch without a
+trial stops after 16,384 scan lines. Each detected frame
+gets its own timing anchor, brightness thresholds and trail fit. The batch
+writes one uncropped grayscale PNG per WAV in scan order, including leader
+rows, with one contrast stretch for the file. Stereo batch input uses the
+left channel. Use Catalog for the 116 oriented pictures and RGB composites.
 
 The reference WAV's SHA-256 is
 `04048a1bd4450c384b22f0e0e6b533dd75d0e3a3099c4a360e86fe75da416515`.

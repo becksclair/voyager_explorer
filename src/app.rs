@@ -1582,7 +1582,7 @@ impl eframe::App for VoyagerApp {
                     ui.add_enabled(timing_available || self.batch_panel.visible, egui::Checkbox::new(&mut self.params.centered_timing, "Centered scan timing"))
                         .on_hover_text("Apply the calibration circle correction to eligible preview and batch images.")
                         .on_disabled_hover_text("Requires the 48 kHz rip, 432 pixels per scan line, sync lock and DC restore in Catalog or Grayscale mode.");
-                    if timing_available || self.params.restoration_trial != crate::sstv::RestorationTrial::Off {
+                    if timing_available || self.batch_panel.visible || self.params.restoration_trial != crate::sstv::RestorationTrial::Off {
                         use crate::sstv::RestorationTrial;
                         egui::ComboBox::from_label("Trial")
                             .selected_text(self.params.restoration_trial.label())
@@ -1590,7 +1590,7 @@ impl eframe::App for VoyagerApp {
                                 for stage in [RestorationTrial::Off, RestorationTrial::Timing, RestorationTrial::Brightness, RestorationTrial::Trails] {
                                     ui.selectable_value(&mut self.params.restoration_trial, stage, stage.label());
                                 }
-                            }).response.on_hover_text("Catalog processes each picture separately. A whole-file decode applies the trails correction only to its detected picture range.");
+                            }).response.on_hover_text("Whole-file batch trials fit each detected frame separately. Catalog also registers the color planes.");
                         if !timing_available && self.params.restoration_trial != RestorationTrial::Off {
                             ui.label(
                                 egui::RichText::new("Trial inactive for this preview")

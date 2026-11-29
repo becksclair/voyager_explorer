@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 
 use crate::audio::WavReader;
 use crate::pipeline::DecodingPipeline;
-use crate::sstv::{DecoderMode, DecoderParams};
+use crate::sstv::{DecoderMode, DecoderParams, RestorationTrial};
 
 #[derive(Debug)]
 pub struct BatchArgs {
@@ -17,12 +17,17 @@ pub struct BatchArgs {
 }
 
 pub fn run_batch_processing(args: BatchArgs) -> Result<()> {
+    run_batch_with_trial(args, RestorationTrial::Off)
+}
+
+pub(crate) fn run_batch_with_trial(args: BatchArgs, trial: RestorationTrial) -> Result<()> {
     tracing::info!("Starting batch processing");
     tracing::info!("Input pattern: {}", args.input_pattern);
     tracing::info!("Output directory: {:?}", args.output_dir);
     tracing::info!("Mode: {:?}", args.mode);
     tracing::info!("DC restore: {}", args.dc_restore);
     tracing::info!("Centered timing requested: {}", args.centered_timing);
+    tracing::info!("Restoration trial: {:?}", trial);
 
     // Capture inputs before creating the output or any missing parent directories.
     let resolved_output_dir = fs::canonicalize(&args.output_dir).ok();
@@ -50,6 +55,7 @@ pub fn run_batch_processing(args: BatchArgs) -> Result<()> {
         mode: args.mode,
         dc_restore: args.dc_restore,
         centered_timing: args.centered_timing,
+        restoration_trial: trial,
         ..DecoderParams::default()
     };
 
@@ -81,7 +87,7 @@ fn process_file(input_path: &Path, output_dir: &Path, pipeline: &DecodingPipelin
 
     // Decode
     let result = pipeline
-        .process(samples, params, reader.sample_rate)
+        .process_batch(samples, params, reader.sample_rate)
         .context("Failed to decode audio")?;
 
     // Convert to image

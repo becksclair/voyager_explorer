@@ -65,6 +65,10 @@ enum Commands {
         /// Use centered scan timing for 48 kHz grayscale with DC restore
         #[arg(long)]
         centered_timing: bool,
+
+        /// Cumulative restoration trial for calibrated 48 kHz scans
+        #[arg(long, value_enum, default_value_t = sstv::RestorationTrial::Off)]
+        trial: sstv::RestorationTrial,
     },
 
     /// Diagnostics: decode windows, spectrograms, sync detection, stats
@@ -107,6 +111,7 @@ fn main() -> eframe::Result {
             mode,
             no_dc_restore,
             centered_timing,
+            trial,
         }) => {
             let args = batch::BatchArgs {
                 input_pattern: input,
@@ -116,7 +121,7 @@ fn main() -> eframe::Result {
                 centered_timing,
             };
 
-            if let Err(e) = batch::run_batch_processing(args) {
+            if let Err(e) = batch::run_batch_with_trial(args, trial) {
                 tracing::error!("Batch processing failed: {:#}", e);
                 std::process::exit(1);
             }

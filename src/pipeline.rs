@@ -577,16 +577,26 @@ impl DecodingPipeline {
         params: &DecoderParams,
         sample_rate: u32,
     ) -> Result<PipelineResult> {
-        // No context here: every caller names the operation itself, and the
-        // decoder's error already says what went wrong.
+        let frame = self
+            .decoder
+            .decode_frame_with_preroll(preroll, samples, params, sample_rate)?;
+        Self::result_from_frame(frame, params)
+    }
+
+    pub(crate) fn process_batch(&self, samples: &[f32], params: &DecoderParams, sample_rate: u32) -> Result<PipelineResult> {
+        let frame = self
+            .decoder
+            .decode_batch_levels(samples, params, sample_rate)?
+            .into_frame(params);
+        Self::result_from_frame(frame, params)
+    }
+
+    fn result_from_frame(frame: crate::sstv::DecodedFrame, params: &DecoderParams) -> Result<PipelineResult> {
         let crate::sstv::DecodedFrame {
             pixels,
             sync_locked,
             picture_rows,
-        } = self
-            .decoder
-            .decode_frame_with_preroll(preroll, samples, params, sample_rate)?;
-
+        } = frame;
         // Detect empty pixel data immediately, fail before computing dimensions
         if pixels.is_empty() {
             anyhow::bail!("Decoded pixels empty");
