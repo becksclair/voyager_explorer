@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod catalog_render;
 pub mod cli;
 pub mod config;
+pub mod destripe;
 pub mod error;
 pub mod image_output;
 pub mod metrics;

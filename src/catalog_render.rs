@@ -10,6 +10,11 @@ use crate::catalog::{channel_catalog, color_triplets, FRAMES_PER_CHANNEL};
 use crate::pipeline::{display_crop_cols, registration_lags};
 use crate::sstv::{normalize_levels, percentile_bounds, DecoderParams, SstvDecoder, DC_RESTORE_PREROLL_SECS};
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CatalogRenderOptions {
+    pub destripe: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct CatalogPicture {
     pub ordinal: usize,
@@ -73,6 +78,16 @@ pub fn catalog_pictures(channel: WaveformChannel) -> Vec<CatalogPicture> {
 }
 
 pub fn render_picture(samples: &[f32], sample_rate: u32, params: &DecoderParams, ranges: &PictureRanges) -> Result<DynamicImage> {
+    render_picture_with_options(samples, sample_rate, params, ranges, CatalogRenderOptions::default())
+}
+
+pub fn render_picture_with_options(
+    samples: &[f32],
+    sample_rate: u32,
+    params: &DecoderParams,
+    ranges: &PictureRanges,
+    options: CatalogRenderOptions,
+) -> Result<DynamicImage> {
     let decoder = SstvDecoder::new();
     let width = params.effective_width();
     let decode = |range: &Range<usize>, params: &DecoderParams| {
@@ -164,12 +179,16 @@ pub fn render_picture(samples: &[f32], sample_rate: u32, params: &DecoderParams,
     // percentile instead puts the noise peaks above black and lifts space.
     let hi = if calibrate_home && lo < 0.0 { 0.0 } else { hi };
     let pixels = normalize_levels(&levels, lo, hi, params.invert, params.gamma);
-    let image: DynamicImage = match &ranges.members {
+    let mut image: DynamicImage = match &ranges.members {
         Members::Gray(_) => GrayImage::from_raw(w, h, pixels)
             .context("invalid grayscale geometry")?
             .into(),
         Members::Rgb(_) => RgbImage::from_raw(w, h, pixels).context("invalid RGB geometry")?.into(),
     };
+    if options.destripe {
+        // Each scan is still a column. The published rotation can turn it into a row.
+        crate::destripe::destripe(&mut image);
+    }
     Ok(published_orientation(image, ranges.ordinal))
 }
 

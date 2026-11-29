@@ -15,7 +15,7 @@ use crate::audio::{WavReader, WaveformChannel};
 use crate::audio_state::AudioError;
 use crate::audio_state::AudioPlaybackState;
 use crate::catalog::FRAMES_PER_CHANNEL;
-use crate::catalog_render::{catalog_pictures, CatalogPicture};
+use crate::catalog_render::{catalog_pictures, CatalogPicture, CatalogRenderOptions};
 use crate::config::AppConfig;
 use crate::error::VoyagerError;
 use crate::metrics::AppMetrics;
@@ -147,6 +147,7 @@ pub struct VoyagerApp {
     image_texture: Option<TextureHandle>,
     params: DecoderParams,
     preview_mode: PreviewMode,
+    catalog_options: CatalogRenderOptions,
     last_decoded: Option<PreviewImage>,
     /// Display-only: hide the decoder's per-line sync/retrace and leader
     /// margins in the image view. Toggling re-skins the cached decode
@@ -253,6 +254,7 @@ impl Default for VoyagerApp {
             image_texture: None,
             params,
             preview_mode: PreviewMode::Catalog,
+            catalog_options: CatalogRenderOptions::default(),
             last_decoded: None,
             crop_sync_margins: true,
             selected_channel: WaveformChannel::Left,
@@ -836,7 +838,11 @@ impl VoyagerApp {
                 self.last_decoded = None;
                 self.image_texture = None;
             }
-            PreviewTarget::Catalog { picture, ranges }
+            PreviewTarget::Catalog {
+                picture,
+                ranges,
+                options: self.catalog_options,
+            }
         } else if let Some(range) = self.image_range_at(position) {
             PreviewTarget::Frame(range)
         } else {
@@ -1599,10 +1605,15 @@ impl eframe::App for VoyagerApp {
                             );
                         }
                     }
-                    if channel_changed || self.preview_mode != previous_mode {
+                    let destripe_changed = catalog_active
+                        && ui.checkbox(&mut self.catalog_options.destripe, "Reduce scan stripes")
+                            .on_hover_text("Apply adaptive destriping to the Catalog preview and its PNG export.")
+                            .changed();
+                    if channel_changed || self.preview_mode != previous_mode || destripe_changed {
                         self.clear_preview();
                         if self.wav_reader.is_some() {
                             self.decode_at_position(self.current_position_samples);
+                            ctx.request_repaint();
                         }
                     } else if self.params != params_before {
                         // A paused grayscale preview must also follow controls that

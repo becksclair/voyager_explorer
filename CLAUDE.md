@@ -38,6 +38,10 @@ Prefer small, incremental changes that keep the app running.
   command. Color planes use the intersection of their registered picture
   rows. Partial scans, excerpts, mono files and duplicated stereo channels
   fall back to single-frame decoding.
+- `destripe.rs` estimates narrow scan-column offsets from smooth regions of
+  a decoded monochrome picture or RGB composite. The catalog renderer runs it
+  on request after normalization and before the published rotation or flip,
+  so it follows the direction of the original scan.
 - `cli.rs` — diagnostics harness: `decode` (time window → PNG with
   rotate/flip/invert/gamma), `spectrogram`, `syncs`, `classify`, `stats`,
   `segment` (auto image-boundary catalog, optional per-image PNG decode

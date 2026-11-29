@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
-use crate::catalog_render::{render_picture, CatalogPicture, PictureRanges};
+use crate::catalog_render::{render_picture_with_options, CatalogPicture, CatalogRenderOptions, PictureRanges};
 use crate::pipeline::{DecodingPipeline, PipelineResult};
 use crate::sstv::DecoderParams;
 
@@ -182,7 +182,11 @@ impl Drop for DecodeOrchestrator {
 pub enum PreviewTarget {
     Window(usize),
     Frame(Range<usize>),
-    Catalog { picture: CatalogPicture, ranges: PictureRanges },
+    Catalog {
+        picture: CatalogPicture,
+        ranges: PictureRanges,
+        options: CatalogRenderOptions,
+    },
 }
 
 #[derive(Debug)]
@@ -243,13 +247,17 @@ fn decode_preview(pipeline: &DecodingPipeline, request: DecodeRequest) -> anyhow
         ..
     } = request;
     let (range, image_end) = match target {
-        PreviewTarget::Catalog { picture, ranges } => {
+        PreviewTarget::Catalog {
+            picture,
+            ranges,
+            options,
+        } => {
             let params = DecoderParams {
                 sync_lock: true,
                 ..params
             };
             // Name the picture: the app shows a repeated message only once.
-            let image = render_picture(&samples, sample_rate, &params, &ranges)
+            let image = render_picture_with_options(&samples, sample_rate, &params, &ranges, options)
                 .with_context(|| format!("picture {:03} ({})", picture.ordinal, picture.label))?;
             return Ok(PreviewImage::Catalog { picture, image });
         }
@@ -374,7 +382,7 @@ mod tests {
     fn worker_returns_the_shared_catalog_render() {
         use crate::audio::WaveformChannel;
         use crate::catalog::FRAMES_PER_CHANNEL;
-        use crate::catalog_render::catalog_pictures;
+        use crate::catalog_render::{catalog_pictures, render_picture};
 
         let sample_rate = 48_000;
         let params = DecoderParams {
@@ -384,13 +392,18 @@ mod tests {
         let width = params.width as usize;
         let picture = catalog_pictures(WaveformChannel::Left)
             .into_iter()
-            .find(|p| p.first != p.last)
+            .find(|p| p.ordinal == 23 && p.first != p.last)
             .unwrap();
         let mut samples = Vec::new();
         let mut bounds = vec![0..0; FRAMES_PER_CHANNEL];
         for (component, range) in bounds[picture.first..=picture.last].iter_mut().enumerate() {
-            let pixels: Vec<_> = (0..width * 96)
-                .map(|i| ((i % width + i / width + 20 * component) % 192) as u8)
+            let pixels: Vec<_> = (0..width * 160)
+                .map(|i| {
+                    let scan = i / width;
+                    let stripe = if scan.is_multiple_of(5) { 10 } else { 0 };
+                    let level = (i % width + scan + 20 * component) % 192;
+                    (24 + level + stripe) as u8
+                })
                 .collect();
             let audio = crate::test_fixtures::encode_image_to_audio(&pixels, width, sample_rate, params.line_duration_ms);
             let start = samples.len();
@@ -398,29 +411,41 @@ mod tests {
             *range = start..samples.len();
         }
         let ranges = picture.ranges(&bounds).unwrap();
-        let expected = render_picture(&samples, sample_rate, &params, &ranges).expect("synthetic triplet renders");
+        let stock = render_picture(&samples, sample_rate, &params, &ranges).expect("synthetic triplet renders");
+        // Picture 23 is rotated 90 degrees. Recover the scan axis before applying the filter.
+        let mut scan_axis = stock.rotate270();
+        crate::destripe::destripe(&mut scan_axis);
+        let filtered = scan_axis.rotate90();
+        assert_ne!(filtered, stock, "the stripes should trigger correction");
         let ordinal = picture.ordinal;
+        let samples: Arc<[f32]> = samples.into();
         let (tx, rx, _handle) = spawn_decode_worker();
-        tx.send(DecodeRequest {
-            id: 0,
-            generation: 9,
-            samples: samples.into(),
-            target: PreviewTarget::Catalog { picture, ranges },
-            params: DecoderParams {
-                sync_lock: false,
-                ..params
-            },
-            sample_rate,
-        })
-        .unwrap();
+        for (destripe, expected) in [(false, stock), (true, filtered)] {
+            tx.send(DecodeRequest {
+                id: 0,
+                generation: 9,
+                samples: Arc::clone(&samples),
+                target: PreviewTarget::Catalog {
+                    picture: picture.clone(),
+                    ranges: ranges.clone(),
+                    options: CatalogRenderOptions { destripe },
+                },
+                params: DecoderParams {
+                    sync_lock: false,
+                    ..params
+                },
+                sample_rate,
+            })
+            .unwrap();
 
-        let result = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        assert_eq!(result.generation, 9);
-        let Some(PreviewImage::Catalog { picture, image }) = result.result else {
-            panic!("expected catalog preview: {:?}", result.error);
-        };
-        assert_eq!(picture.ordinal, ordinal);
-        assert_eq!(image, expected);
+            let result = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(result.generation, 9);
+            let Some(PreviewImage::Catalog { picture, image }) = result.result else {
+                panic!("expected catalog preview: {:?}", result.error);
+            };
+            assert_eq!(picture.ordinal, ordinal);
+            assert_eq!(image, expected);
+        }
     }
 
     #[test]

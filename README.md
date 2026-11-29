@@ -72,6 +72,15 @@ alternating scan-line stripes, and verifies color against the Solar Spectrum
 and Earth's scale lettering, clouds and ocean. Two dark-water measurements
 on *School of Fish* check for the longer streaks that follow a bright edge.
 
+Enable **Reduce scan stripes** in Catalog mode to clean up fine bands in
+smooth areas such as the sky in picture 045, *Monument Valley*. This optional
+post-processor estimates stripe intensity from the decoded picture. It works
+on monochrome pictures and registered RGB composites, with any **Trial**
+setting. The preview and **Export Current Image…** use the same result.
+For a full catalog export, add `--destripe` to the command above. The default
+is off. Faint details that run along a stripe can lose contrast, as seen on
+the façade of picture 090, *Taj Mahal*.
+
 With **DC restore** enabled, the decoder uses the alternating sync pulses
 and blank intervals in the 48 kHz recording to reduce scan-line streaks.
 On the Solar Spectrum it measures the dark field above and below the band

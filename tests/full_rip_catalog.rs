@@ -229,6 +229,66 @@ fn centered_catalog_from_full_rip() {
     check_catalog_from_full_rip(true);
 }
 
+#[test]
+#[ignore = "requires assets/golden_record_stereo_48k.wav"]
+fn adaptive_destriping_reduces_monument_valley_sky_bands() {
+    use voyager_explorer::{
+        analysis::find_image_bounds,
+        audio::{WavReader, WaveformChannel},
+        catalog_render::{catalog_pictures, render_picture_with_options, CatalogRenderOptions},
+        sstv::{DecoderParams, RestorationTrial},
+    };
+
+    let reader = WavReader::from_file("assets/golden_record_stereo_48k.wav").unwrap();
+    let channel = WaveformChannel::Left;
+    let samples = reader.get_samples(channel);
+    let frames = find_image_bounds(samples, reader.sample_rate, &Default::default())
+        .into_iter()
+        .map(|frame| frame.start_sample..frame.end_sample)
+        .collect::<Vec<_>>();
+    let picture = catalog_pictures(channel).into_iter().find(|p| p.ordinal == 45).unwrap();
+    let ranges = picture.ranges(&frames).unwrap();
+    // Measure the default render as well as the brightness trial.
+    for restoration_trial in [RestorationTrial::Off, RestorationTrial::Brightness] {
+        let params = DecoderParams {
+            restoration_trial,
+            ..Default::default()
+        };
+        let [before, after] = [false, true].map(|destripe| {
+            render_picture_with_options(
+                samples,
+                reader.sample_rate,
+                &params,
+                &ranges,
+                CatalogRenderOptions { destripe },
+            )
+            .unwrap()
+        });
+        assert_eq!(after.dimensions(), before.dimensions());
+        assert_eq!(after.color(), image::ColorType::Rgb8);
+
+        // Average down each column of clear sky, then isolate narrow changes across
+        // adjacent columns. These two regions were selected before fitting the filter.
+        for rows in [24..39, 42..57] {
+            let stripe_energy = |image: &DynamicImage| {
+                let luma = image.to_luma8();
+                let profile: Vec<_> = (131..353)
+                    .map(|x| {
+                        rows.clone().map(|y| f64::from(luma.get_pixel(x, y)[0])).sum::<f64>() / f64::from(rows.end - rows.start)
+                    })
+                    .collect();
+                profile.windows(3).map(|w| (w[1] - (w[0] + w[2]) * 0.5).powi(2)).sum::<f64>()
+            };
+            let ratio = (stripe_energy(&after) / stripe_energy(&before)).sqrt();
+            assert!(
+                ratio < 0.8,
+                "{restoration_trial:?}: clear sky at {rows:?} retained {:.1}% of its scan-column RMS",
+                100.0 * ratio
+            );
+        }
+    }
+}
+
 fn check_catalog_from_full_rip(centered_timing: bool) {
     let temp = tempfile::tempdir().unwrap();
     let out = temp.path().join("catalog");

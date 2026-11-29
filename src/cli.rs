@@ -12,6 +12,7 @@ use crate::analysis::{
     SegmentImagesParams, SignalStats, SpectrogramParams, SyncParams,
 };
 use crate::audio::{WavReader, WaveformChannel};
+use crate::catalog_render::{catalog_pictures, render_picture_with_options, CatalogRenderOptions};
 use crate::pipeline::DecodingPipeline;
 use crate::sstv::{DecoderMode, DecoderParams, RestorationTrial};
 
@@ -30,6 +31,9 @@ pub enum DiagnosticsCommand {
         /// Cumulative restoration trial on the calibrated 48 kHz scan
         #[arg(long, value_enum, default_value = "off")]
         trial: RestorationTrial,
+        /// Reduce periodic scan stripes in the finished pictures
+        #[arg(long)]
+        destripe: bool,
     },
 
     /// Decode a time window of a WAV file to a PNG image
@@ -279,7 +283,8 @@ pub fn run(command: DiagnosticsCommand) -> Result<()> {
             output,
             centered_timing,
             trial,
-        } => export_catalog(&input, &output, centered_timing, trial)?,
+            destripe,
+        } => export_catalog(&input, &output, centered_timing, trial, CatalogRenderOptions { destripe })?,
         DiagnosticsCommand::Decode {
             input,
             start,
@@ -700,8 +705,8 @@ fn export_catalog(
     output: &std::path::Path,
     centered_timing: bool,
     trial: RestorationTrial,
+    options: CatalogRenderOptions,
 ) -> Result<()> {
-    use crate::catalog_render::{catalog_pictures, render_picture};
     use std::fs;
 
     let reader = WavReader::from_file(input)?;
@@ -738,7 +743,7 @@ fn export_catalog(
             .collect();
         for picture in catalog_pictures(channel) {
             let ranges = picture.ranges(&bounds).with_context(|| format!("{channel:?} channel"))?;
-            let image = render_picture(samples, reader.sample_rate, &params, &ranges)
+            let image = render_picture_with_options(samples, reader.sample_rate, &params, &ranges, options)
                 .with_context(|| format!("picture {} ({})", picture.ordinal, picture.label))?;
             let name = format!("{:03}_{}.png", picture.ordinal, slugify(picture.label));
             image
