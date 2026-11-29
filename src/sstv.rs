@@ -1,3 +1,7 @@
+mod brightness;
+mod fractional;
+mod trails;
+
 use std::f32::consts::PI;
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -58,6 +62,27 @@ pub enum DecoderMode {
     PseudoColor,
 }
 
+/// Cumulative restoration experiments for the calibrated 48 kHz scan.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum RestorationTrial {
+    #[default]
+    Off,
+    Timing,
+    Brightness,
+    Trails,
+}
+
+impl RestorationTrial {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Timing => "Fractional sync timing",
+            Self::Brightness => "Timing + brightness",
+            Self::Trails => "Timing + brightness + trails",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DecoderParams {
     /// Nominal scan-line duration in ms. With `sync_lock` this seeds the sync
@@ -76,6 +101,7 @@ pub struct DecoderParams {
     pub dc_restore: bool,
     /// Apply the centered calibration-circle timing correction to restored levels.
     pub centered_timing: bool,
+    pub restoration_trial: RestorationTrial,
     /// Live-decode window length in seconds (used by the decode worker to
     /// slice around the playback position, not by `decode` itself).
     pub decode_window_secs: f64,
@@ -103,14 +129,21 @@ impl DecoderParams {
             && self.dc_restore
     }
 
-    /// Say so when centered timing was requested but these settings or the
-    /// sample rate rule it out, since the decoder then leaves it off.
+    /// Say so when centered timing or a restoration trial was requested but
+    /// these settings or the sample rate rule it out, since the decoder then
+    /// leaves it off.
     pub fn warn_if_centered_timing_unsupported(&self, sample_rate: u32) {
-        if self.centered_timing && !self.supports_centered_timing(sample_rate) {
+        let trial = self.restoration_trial != RestorationTrial::Off;
+        if (self.centered_timing || trial) && !self.supports_centered_timing(sample_rate) {
+            let ignored = match (self.centered_timing, trial) {
+                (true, true) => "Centered timing and restoration trial",
+                (true, false) => "Centered timing",
+                _ => "Restoration trial",
+            };
             tracing::warn!(
                 sample_rate,
                 width = self.width,
-                "Centered timing ignored: it needs 48 kHz audio, width 432, sync lock, DC restore and grayscale mode"
+                "{ignored} ignored: needs 48 kHz audio, width 432, sync lock, DC restore and grayscale mode"
             );
         }
     }
@@ -125,6 +158,7 @@ impl Default for DecoderParams {
             sync_lock: true,
             dc_restore: true,
             centered_timing: false,
+            restoration_trial: RestorationTrial::Off,
             decode_window_secs: 2.0,
             mode: DecoderMode::Grayscale,
             width: VOYAGER_SCAN_WIDTH,
@@ -502,8 +536,15 @@ impl SstvDecoder {
         // inverse filter's low-frequency boost cannot raise leader activity
         // above the noise floor.
         let want_picture_rows = detect_picture_rows && sync_locked && params.mode == DecoderMode::Grayscale;
+        let trial = if sync_locked && params.supports_centered_timing(sample_rate) {
+            params.restoration_trial
+        } else {
+            RestorationTrial::Off
+        };
         let (levels, picture_rows) = if params.dc_restore {
-            let picture_rows = if want_picture_rows {
+            // The trials anchor on the picture, so they measure it for every
+            // caller. It is returned only to the callers that asked.
+            let picture_rows = if want_picture_rows || trial != RestorationTrial::Off {
                 let raw_levels = resample_ranges(samples, 0, None);
                 find_picture_rows_resampled(&raw_levels, width, samples_per_line)
             } else {
@@ -547,11 +588,31 @@ impl SstvDecoder {
             }
             let positions = (params.centered_timing && sync_locked && params.supports_centered_timing(sample_rate))
                 .then(|| CENTERED_TIMING_POSITIONS.as_slice());
-            let mut levels = resample_ranges(&restored, base, positions);
+            let mut levels = if trial != RestorationTrial::Off {
+                fractional::resample(
+                    samples,
+                    &restored,
+                    base,
+                    &line_ranges,
+                    width,
+                    positions,
+                    picture_rows.as_ref(),
+                )
+            } else {
+                resample_ranges(&restored, base, positions)
+            };
             if remaster_scan {
-                suppress_scan_residue(samples, &line_ranges, &mut levels, width);
+                suppress_scan_residue(
+                    samples,
+                    &line_ranges,
+                    &mut levels,
+                    width,
+                    trial,
+                    picture_rows.as_ref(),
+                    fast_sync_decay,
+                );
             }
-            (levels, picture_rows)
+            (levels, picture_rows.filter(|_| want_picture_rows))
         } else {
             let levels = resample_ranges(samples, 0, None);
             let picture_rows = want_picture_rows
@@ -683,7 +744,15 @@ fn reference_to_blanking(samples: &mut [f32], lines: &[Range<usize>], base: usiz
 /// difference of each line and its neighbors. Averaging those neighbors
 /// cancels a linear scene gradient across lines. The median rejects edges
 /// or dropouts that affect a minority of lines at a given scan phase.
-fn suppress_scan_residue(raw: &[f32], lines: &[Range<usize>], levels: &mut [f32], width: usize) {
+fn suppress_scan_residue(
+    raw: &[f32],
+    lines: &[Range<usize>],
+    levels: &mut [f32],
+    width: usize,
+    trial: RestorationTrial,
+    picture: Option<&Range<usize>>,
+    fast_sync_decay: bool,
+) {
     if width < 32 {
         return;
     }
@@ -697,8 +766,27 @@ fn suppress_scan_residue(raw: &[f32], lines: &[Range<usize>], levels: &mut [f32]
             let pulse = median_phase_difference(raw, raw_lines, 960..980);
             // The profile need not know the exact pulse edge. The slope does
             // rely on a trailing blank, so require the usual pulse geometry.
-            if (0.2..0.45).contains(&(porch / pulse)) {
-                subtract_blanking_drift(run_levels, width);
+            let picture_in_run = picture
+                .map(|rows| {
+                    rows.start.saturating_sub(run.start).min(run.len())..rows.end.saturating_sub(run.start).min(run.len())
+                })
+                .filter(|rows| !rows.is_empty());
+            let supplement = if (0.2..0.45).contains(&(porch / pulse)) {
+                let trail_model = picture_in_run
+                    .clone()
+                    .filter(|_| trial == RestorationTrial::Trails)
+                    .map(|rows| (rows, fast_sync_decay));
+                subtract_blanking_drift(run_levels, width, trail_model)
+            } else {
+                None
+            };
+            if matches!(trial, RestorationTrial::Brightness | RestorationTrial::Trails) {
+                brightness::correct(run_levels, width, picture_in_run.unwrap_or(0..run.len()));
+            }
+            if let Some(shape) = supplement {
+                for (level, offset) in run_levels.iter_mut().zip(shape) {
+                    *level -= offset;
+                }
             }
         }
     }
@@ -717,11 +805,11 @@ fn contiguous_scan_runs(lines: &[Range<usize>]) -> impl Iterator<Item = Range<us
 /// 48 kHz remaster. Measure each trace's excess blank-to-blank slope against
 /// the common porch difference. That difference contains a fixed offset,
 /// so forcing the two porches to the same voltage would shade the picture.
-fn subtract_blanking_drift(levels: &mut [f32], width: usize) {
+fn subtract_blanking_drift(levels: &mut [f32], width: usize, trail_model: Option<(Range<usize>, bool)>) -> Option<Vec<f32>> {
     let leading = width * 4 / 100..width * 7 / 100;
     let trailing = width * 925 / 1000..width * 94 / 100;
     if leading.is_empty() || trailing.is_empty() {
-        return;
+        return None;
     }
     let mean = |porch: &[f32]| porch.iter().sum::<f32>() / porch.len() as f32;
     let differences: Vec<_> = levels
@@ -738,6 +826,7 @@ fn subtract_blanking_drift(levels: &mut [f32], width: usize) {
             ((phase - 0.055) / (0.933 - 0.055)).clamp(0.0, 1.0) * ((0.95 - phase) / 0.01).clamp(0.0, 1.0)
         })
         .collect();
+    let supplement = trail_model.map(|(rows, fast)| trails::supplement(levels, width, rows, fast, &ramp));
     let ramp_span = mean(&ramp[trailing]) - mean(&ramp[leading]);
     for (i, line) in levels.chunks_exact_mut(width).enumerate() {
         let mut neighbors: [f32; 5] = std::array::from_fn(|j| differences[(i + j).saturating_sub(2).min(differences.len() - 1)]);
@@ -747,6 +836,7 @@ fn subtract_blanking_drift(levels: &mut [f32], width: usize) {
             *value -= excess * weight;
         }
     }
+    supplement
 }
 
 fn alternating_sync_present(raw: &[f32], lines: &[Range<usize>]) -> bool {
@@ -1577,6 +1667,77 @@ mod tests {
         assert_eq!(decode(&unsynced, &params).levels, centered.levels);
     }
 
+    #[test]
+    fn restoration_trials_apply_only_to_supported_alternating_scans() {
+        const LINES: usize = 128;
+        let decoder = SstvDecoder::new();
+        let params = DecoderParams::default();
+        let sample_rate = 48_000;
+        // Quiet leader on both sides of the picture keeps its rows a strict
+        // subset of the sync-locked run.
+        let pixels: Vec<_> = (0..LINES)
+            .flat_map(|y| {
+                (0..64).map(move |x| {
+                    if (12..92).contains(&y) {
+                        ((x * 4 + y * 7) % 256) as u8
+                    } else {
+                        ((x + y) % 2) as u8
+                    }
+                })
+            })
+            .collect();
+        let plain = crate::test_fixtures::encode_image_to_audio(&pixels, 64, sample_rate, params.line_duration_ms);
+        // The remaster widens every other sync pulse.
+        let mut audio = plain.clone();
+        let period = f64::from(params.line_duration_ms) / 1000.0 * f64::from(sample_rate);
+        for line in (1..LINES).step_by(2) {
+            let start = (line as f64 * period).round() as usize;
+            audio[start - 12..start].fill(1.0);
+        }
+        let decode =
+            |audio: &[f32], params: &DecoderParams| decoder.decode_levels_with_metadata(&[], audio, params, sample_rate).unwrap();
+
+        let off = decode(&audio, &params);
+        let picture = off.picture_rows.clone().expect("picture rows");
+        assert!(off.sync_locked && picture.start > 0 && picture.end < off.levels.len() / params.effective_width());
+        for trial in [
+            RestorationTrial::Timing,
+            RestorationTrial::Brightness,
+            RestorationTrial::Trails,
+        ] {
+            let on = DecoderParams {
+                restoration_trial: trial,
+                ..params
+            };
+            let decoded = decode(&audio, &on);
+            assert_eq!(decoded.picture_rows, off.picture_rows);
+            assert_eq!(decoded.levels.len(), off.levels.len());
+            assert_ne!(decoded.levels, off.levels, "{trial:?} left the scan unchanged");
+            // Callers that skip the metadata decode the same picture.
+            assert_eq!(decoder.decode_levels(&audio, &on, sample_rate).unwrap(), decoded.levels);
+
+            // Equal pulses give no parity to calibrate against.
+            assert_eq!(decode(&plain, &on).levels, decode(&plain, &params).levels);
+            for unsupported in [
+                DecoderParams {
+                    dc_restore: false,
+                    ..params
+                },
+                DecoderParams {
+                    mode: DecoderMode::PseudoColor,
+                    ..params
+                },
+                DecoderParams { width: 400, ..params },
+            ] {
+                let requested = DecoderParams {
+                    restoration_trial: trial,
+                    ..unsupported
+                };
+                assert_eq!(decode(&audio, &requested).levels, decode(&audio, &unsupported).levels);
+            }
+        }
+    }
+
     // ---- percentile_bounds: robustness to non-finite values ----
 
     #[test]
@@ -1750,10 +1911,18 @@ mod tests {
 
         // Without alternating raw sync pulses, alternate-line content is left alone.
         let mut no_alternating_sync = levels.clone();
-        suppress_scan_residue(&vec![0.0; raw.len()], &lines, &mut no_alternating_sync, WIDTH);
+        suppress_scan_residue(
+            &vec![0.0; raw.len()],
+            &lines,
+            &mut no_alternating_sync,
+            WIDTH,
+            RestorationTrial::Off,
+            None,
+            false,
+        );
         assert_eq!(no_alternating_sync, levels);
 
-        suppress_scan_residue(&raw, &lines, &mut levels, WIDTH);
+        suppress_scan_residue(&raw, &lines, &mut levels, WIDTH, RestorationTrial::Off, None, false);
         for (line, expected) in levels.as_chunks::<WIDTH>().0.iter().zip(expected.as_chunks::<WIDTH>().0) {
             for (&actual, &expected) in line[9..89].iter().zip(&expected[9..89]) {
                 assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
@@ -1774,7 +1943,7 @@ mod tests {
                 levels.push(picture + slope * ((position - 0.055) / (0.933 - 0.055)).clamp(0.0, 1.0));
             }
         }
-        subtract_blanking_drift(&mut levels, WIDTH);
+        subtract_blanking_drift(&mut levels, WIDTH, None);
         for (actual, expected) in levels.as_chunks::<WIDTH>().0.iter().zip(original.as_chunks::<WIDTH>().0) {
             for (&got, &want) in actual[40..384].iter().zip(&expected[40..384]) {
                 assert!((got - want).abs() < 1e-4, "{got} != {want}");

@@ -76,6 +76,11 @@ Prefer small, incremental changes that keep the app running.
   The 1200 Hz FFT tone detector remains for navigation only (tone regions,
   not per-line syncs). PseudoColor (3 scanlines as RGB) is a legacy mode;
   catalog mode uses registered RGB frame triplets.
+- `sstv/` — the opt-in `RestorationTrial` stages behind
+  `DecoderParams::restoration_trial` (`catalog --trial`, GUI Trial menu):
+  `fractional` (sub-sample sync boundaries), `brightness` (leading-blank
+  offsets) and `trails` (bright-region response). Each stage includes the
+  ones before it.
 - `analysis/` — `spectrogram` (STFT → labeled PNG), `stats` (RMS/peak/
   ZCR/crest/dominant), `classify` (silence/tone/image-periodic/broadband
   segments), `sync` (spike+falling-edge line detector, predictive
@@ -143,6 +148,20 @@ circle-derived, mean-centered sampling curve to DC-restored, sync-locked
 uses the same curve for each plane. The curve tapers inside the display
 crop, preserving the edge sampling bins and the mean scan position. Both
 modes have full-rip regressions.
+The catalog restoration trials refine sub-sample sync boundaries in each
+contiguous run of credible alternating pulses. They anchor mean picture
+position to the stock boundaries and sample the restored waveform on either
+the standard or centered grid. Raw segmentation, detected picture rows and
+the RGB registration control use the established pipeline. The cumulative
+brightness stage removes part of each trace’s agreeing leading-blank residual
+after parity/drift correction and protects broad picture edges. Its contrast
+thresholds use detected picture rows within each run, falling back to the
+run span when no picture rows are available there. The trails
+stage fits the measured sync decay to one of two source-calibrated responses.
+It combines an integral with an 80-column exponential, centers by pulse parity,
+and projects out the blank-to-blank ramp. It measures this shape before the
+drift correction and subtracts at most one quarter after brightness correction,
+capped to 1% of the picture span.
 The Solar Spectrum renderer interpolates color offsets from its measured
 black field and preserves the RGB mean and original contrast bounds.
 On Home, the renderer samples the black margin beside the globe to remove

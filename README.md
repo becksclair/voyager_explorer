@@ -94,6 +94,32 @@ before loading a preview. To export the full catalog with centered timing, run
 cargo run --release -- catalog --input assets/golden_record_stereo_48k.wav --output centered-catalog --centered-timing
 ```
 
+The **Trial** menu in Decode Controls selects an experimental restoration for the
+48 kHz rip. The default is **Off**. **Fractional sync timing** measures the
+midpoint of each falling sync pulse and refines line boundaries before sampling
+the restored waveform. The mean position of each run is anchored to the detected
+picture. Catalog color keeps the established registration across scan lines.
+The trial works with either setting of **Centered scan timing**. To export
+the same experiment from the CLI, add `--trial timing` to the catalog command.
+
+**Timing + brightness** (`--trial brightness`) also uses two samples of each
+line’s leading blank to reduce narrow brightness stripes. Their measurements
+must agree. Strong picture borders limit where the correction applies. The
+maximum offset is 1.2% of the 1st–99th percentile contrast measured in the
+detected picture rows, or across the current sync run when no picture rows
+are available there.
+
+**Timing + brightness + trails** (`--trial trails`) adds a waveform-derived
+model of how bright regions affect the rest of a scan. It preserves the mean
+levels of both blank intervals and limits each trace’s adjustment to 1% of
+the picture span. The trail model requires detected picture bounds.
+
+Use Catalog for a full recording. Whole-file batch and preview windows can
+contain several pictures in one decode. In that case the decoder identifies
+one picture range. Other runs use their own mean for fractional timing and
+their own contrast for brightness, and only the detected picture receives
+the trails correction.
+
 The reference WAV's SHA-256 is
 `04048a1bd4450c384b22f0e0e6b533dd75d0e3a3099c4a360e86fe75da416515`.
 

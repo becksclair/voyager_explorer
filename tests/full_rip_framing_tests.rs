@@ -6,10 +6,12 @@ use voyager_explorer::audio::WavReader;
 use voyager_explorer::pipeline::DecodingPipeline;
 use voyager_explorer::sstv::DecoderParams;
 
+const FULL_RIP: &str = "assets/golden_record_stereo_48k.wav";
+
 #[test]
 #[ignore = "requires assets/golden_record_stereo_48k.wav"]
 fn full_rip_keeps_all_156_pictures_inside_their_frame_bounds() {
-    let reader = WavReader::from_file("assets/golden_record_stereo_48k.wav").expect("load the full rip");
+    let reader = WavReader::from_file(FULL_RIP).expect("load the full rip");
     let pipeline = DecodingPipeline::new();
     let params = DecoderParams::default();
 

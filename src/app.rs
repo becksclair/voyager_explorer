@@ -1582,13 +1582,34 @@ impl eframe::App for VoyagerApp {
                     ui.add_enabled(timing_available || self.batch_panel.visible, egui::Checkbox::new(&mut self.params.centered_timing, "Centered scan timing"))
                         .on_hover_text("Apply the calibration circle correction to eligible preview and batch images.")
                         .on_disabled_hover_text("Requires the 48 kHz rip, 432 pixels per scan line, sync lock and DC restore in Catalog or Grayscale mode.");
+                    if timing_available || self.params.restoration_trial != crate::sstv::RestorationTrial::Off {
+                        use crate::sstv::RestorationTrial;
+                        egui::ComboBox::from_label("Trial")
+                            .selected_text(self.params.restoration_trial.label())
+                            .show_ui(ui, |ui| {
+                                for stage in [RestorationTrial::Off, RestorationTrial::Timing, RestorationTrial::Brightness, RestorationTrial::Trails] {
+                                    ui.selectable_value(&mut self.params.restoration_trial, stage, stage.label());
+                                }
+                            }).response.on_hover_text("Catalog processes each picture separately. A whole-file decode applies the trails correction only to its detected picture range.");
+                        if !timing_available && self.params.restoration_trial != RestorationTrial::Off {
+                            ui.label(
+                                egui::RichText::new("Trial inactive for this preview")
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                    }
                     if channel_changed || self.preview_mode != previous_mode {
                         self.clear_preview();
                         if self.wav_reader.is_some() {
                             self.decode_at_position(self.current_position_samples);
                         }
                     } else if self.params != params_before {
-                        if catalog_active || self.params.centered_timing != params_before.centered_timing {
+                        // A paused grayscale preview must also follow controls that
+                        // turn the selected trial off or back on.
+                        let trial_inputs_changed = self.params.restoration_trial != crate::sstv::RestorationTrial::Off
+                            && (self.params.dc_restore != params_before.dc_restore || self.params.sync_lock != params_before.sync_lock);
+                        if catalog_active || trial_inputs_changed || self.params.centered_timing != params_before.centered_timing || self.params.restoration_trial != params_before.restoration_trial {
                             // Keep the current picture visible while the new settings render.
                             self.last_decode_error = None;
                             self.decode_at_position(self.current_position_samples);

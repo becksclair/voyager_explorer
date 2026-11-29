@@ -75,7 +75,7 @@ pub fn catalog_pictures(channel: WaveformChannel) -> Vec<CatalogPicture> {
 pub fn render_picture(samples: &[f32], sample_rate: u32, params: &DecoderParams, ranges: &PictureRanges) -> Result<DynamicImage> {
     let decoder = SstvDecoder::new();
     let width = params.effective_width();
-    let decode = |range: &Range<usize>| {
+    let decode = |range: &Range<usize>, params: &DecoderParams| {
         let frame = samples.get(range.clone()).context("catalog frame outside audio")?;
         let pre = (sample_rate as f64 * DC_RESTORE_PREROLL_SECS) as usize;
         let decoded = decoder.decode_levels_with_metadata(
@@ -97,10 +97,28 @@ pub fn render_picture(samples: &[f32], sample_rate: u32, params: &DecoderParams,
         Members::Gray(range) => std::slice::from_ref(range),
         Members::Rgb(rgb) => rgb,
     };
-    let mut planes = frames.iter().map(decode).collect::<Result<Vec<_>>>()?;
+    let mut planes = frames.iter().map(|range| decode(range, params)).collect::<Result<Vec<_>>>()?;
     let mut lags = [0; 3];
     if let [red, green, blue] = planes.as_slice() {
-        let channels = [red, green, blue];
+        // These trials adjust brightness and timing within a trace. Keep the
+        // reviewed registration across traces, including the common crop.
+        // Settings the trials do not support already decode without them.
+        let registration;
+        let trial_off =
+            params.restoration_trial == crate::sstv::RestorationTrial::Off || !params.supports_centered_timing(sample_rate);
+        let channels = if trial_off {
+            [red, green, blue]
+        } else {
+            let control = DecoderParams {
+                restoration_trial: crate::sstv::RestorationTrial::Off,
+                ..*params
+            };
+            registration = frames
+                .iter()
+                .map(|frame| decode(frame, &control))
+                .collect::<Result<Vec<_>>>()?;
+            [&registration[0], &registration[1], &registration[2]]
+        };
         (lags[1], lags[2]) = registration_lags(channels.map(|p| p.0.as_slice()), &channels.map(|p| Some(p.1.clone())), width);
     }
 

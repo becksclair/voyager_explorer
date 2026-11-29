@@ -13,7 +13,7 @@ use crate::analysis::{
 };
 use crate::audio::{WavReader, WaveformChannel};
 use crate::pipeline::DecodingPipeline;
-use crate::sstv::{DecoderMode, DecoderParams};
+use crate::sstv::{DecoderMode, DecoderParams, RestorationTrial};
 
 #[derive(Subcommand)]
 pub enum DiagnosticsCommand {
@@ -27,6 +27,9 @@ pub enum DiagnosticsCommand {
         /// Use centered scan timing for 48 kHz catalog pictures, including RGB triplets
         #[arg(long)]
         centered_timing: bool,
+        /// Cumulative restoration trial on the calibrated 48 kHz scan
+        #[arg(long, value_enum, default_value = "off")]
+        trial: RestorationTrial,
     },
 
     /// Decode a time window of a WAV file to a PNG image
@@ -275,7 +278,8 @@ pub fn run(command: DiagnosticsCommand) -> Result<()> {
             input,
             output,
             centered_timing,
-        } => export_catalog(&input, &output, centered_timing)?,
+            trial,
+        } => export_catalog(&input, &output, centered_timing, trial)?,
         DiagnosticsCommand::Decode {
             input,
             start,
@@ -691,7 +695,12 @@ pub fn run(command: DiagnosticsCommand) -> Result<()> {
 }
 
 /// Publish the complete two-channel catalog after all pictures render.
-fn export_catalog(input: &std::path::Path, output: &std::path::Path, centered_timing: bool) -> Result<()> {
+fn export_catalog(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    centered_timing: bool,
+    trial: RestorationTrial,
+) -> Result<()> {
     use crate::catalog_render::{catalog_pictures, render_picture};
     use std::fs;
 
@@ -699,6 +708,10 @@ fn export_catalog(input: &std::path::Path, output: &std::path::Path, centered_ti
     anyhow::ensure!(
         reader.has_distinct_stereo_channels(),
         "catalog export requires two distinct stereo channels"
+    );
+    anyhow::ensure!(
+        trial == RestorationTrial::Off || reader.sample_rate == 48_000,
+        "catalog restoration trials require the calibrated 48 kHz rip"
     );
     match fs::symlink_metadata(output) {
         Ok(_) => anyhow::bail!("catalog destination already exists: {}", output.display()),
@@ -713,6 +726,7 @@ fn export_catalog(input: &std::path::Path, output: &std::path::Path, centered_ti
     let staging = tempfile::Builder::new().prefix(".voyager-catalog-").tempdir_in(parent)?;
     let params = DecoderParams {
         centered_timing,
+        restoration_trial: trial,
         ..DecoderParams::default()
     };
     params.warn_if_centered_timing_unsupported(reader.sample_rate);

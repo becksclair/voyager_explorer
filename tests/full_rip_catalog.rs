@@ -232,15 +232,7 @@ fn centered_catalog_from_full_rip() {
 fn check_catalog_from_full_rip(centered_timing: bool) {
     let temp = tempfile::tempdir().unwrap();
     let out = temp.path().join("catalog");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_voyager_explorer"));
-    command
-        .args(["catalog", "--input", "assets/golden_record_stereo_48k.wav", "--output"])
-        .arg(&out);
-    if centered_timing {
-        command.arg("--centered-timing");
-    }
-    let result = command.output().expect("run catalog export");
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    export_catalog(&out, centered_timing, None);
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 116);
     let mut count = 0;
     let mut rgb = 0;
@@ -293,4 +285,55 @@ fn check_catalog_from_full_rip(centered_timing: bool) {
         }
     }
     assert_eq!((count, rgb), (116, 20));
+}
+
+fn export_catalog(out: &std::path::Path, centered_timing: bool, trial: Option<&str>) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_voyager_explorer"));
+    command
+        .args(["catalog", "--input", "assets/golden_record_stereo_48k.wav", "--output"])
+        .arg(out);
+    if centered_timing {
+        command.arg("--centered-timing");
+    }
+    if let Some(trial) = trial {
+        command.args(["--trial", trial]);
+    }
+    let result = command.output().expect("run catalog export");
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}
+
+#[test]
+#[ignore = "requires assets/golden_record_stereo_48k.wav"]
+fn restoration_trials_preserve_registered_geometry_and_color() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut previous_home = None;
+    for stage in ["off", "timing", "brightness", "trails"] {
+        let out = temp.path().join(stage);
+        export_catalog(&out, true, Some(stage));
+        for line in BASELINE.lines().filter(|line| !line.starts_with('#')) {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let img = image::open(out.join(fields[0])).unwrap();
+            assert_eq!(
+                format!("{}x{}", img.width(), img.height()),
+                fields[1],
+                "{stage} {}",
+                fields[0]
+            );
+            assert_eq!(img.color().channel_count(), fields[2].parse::<u8>().unwrap());
+            // The brightness and trails stages move whole traces.
+            check_alternating_lines(&img, &format!("{stage} {}", fields[0]));
+            if fields[0].starts_with("008_") {
+                check_spectrum(&img);
+            }
+            if fields[0].starts_with("055_") {
+                check_fish_shadow(&img);
+            }
+            if fields[0].starts_with("012_") {
+                check_earth_color(&img);
+                let pixels = img.into_bytes();
+                assert_ne!(previous_home.as_ref(), Some(&pixels), "{stage} should change the Home render");
+                previous_home = Some(pixels);
+            }
+        }
+    }
 }
