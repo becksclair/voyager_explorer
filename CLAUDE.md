@@ -24,10 +24,19 @@ Prefer small, incremental changes that keep the app running.
   rows, burst-open frames not sheared, Earth-triplet composites) run with
   `cargo test --test excerpt_fixture_tests -- --ignored`.
 
+- `just verify-catalog` runs the full stereo asset regressions over 156 source
+  planes and 116 final images, including geometry and RGB order.
+
 ## Architecture
 
 - `main.rs` — eframe entry point plus clap CLI: `batch`, the diagnostics
   subcommands (flattened from `cli.rs`), and a `--load <wav>` GUI flag.
+- `catalog_render.rs` maps each published catalog entry to its source ranges
+  and renders the oriented picture. The desktop Catalog preview and its PNG
+  export share these pixels with the `catalog --input WAV --output NEW_DIR`
+  command. Color planes use the intersection of their registered picture
+  rows. Partial scans, excerpts, mono files and duplicated stereo channels
+  fall back to single-frame decoding.
 - `cli.rs` — diagnostics harness: `decode` (time window → PNG with
   rotate/flip/invert/gamma), `spectrogram`, `syncs`, `classify`, `stats`,
   `segment` (auto image-boundary catalog, optional per-image PNG decode
@@ -57,14 +66,15 @@ Prefer small, incremental changes that keep the app running.
   `decode`/`segment`/`batch`, "DC restore" in GUI; GUI batch inherits
   the active preview `DecoderParams` with the batch panel's mode;
   windowed decodes warm the filter on `DC_RESTORE_PREROLL_SECS` of
-  preceding audio; standalone slices, and windows with under 30 ms of
-  audio before them, warm on their first two contiguous scan lines; sync
+  preceding audio. Sync-locked grayscale lines use the median blanking
+  level after sync to correct their baseline. Short windows (under 60 ms
+  of pre-roll for sync-locked grayscale) warm on their first two contiguous scan lines; sync
   tracking and picture-row detection still measure the raw signal),
   anti-aliased per-line resampling, percentile normalization with
   `invert`/`gamma`.
   The 1200 Hz FFT tone detector remains for navigation only (tone regions,
   not per-line syncs). PseudoColor (3 scanlines as RGB) is a legacy mode;
-  real Voyager color (frame triplets) is Phase 14.
+  catalog mode uses registered RGB frame triplets.
 - `analysis/` — `spectrogram` (STFT → labeled PNG), `stats` (RMS/peak/
   ZCR/crest/dominant), `classify` (silence/tone/image-periodic/broadband
   segments), `sync` (spike+falling-edge line detector, predictive
@@ -78,8 +88,9 @@ Prefer small, incremental changes that keep the app running.
   runs and tone-classified runs), `picture` (`find_picture_rows`: the
   rows of one decoded frame that hold the picture, found from raw levels
   by dropping leader lines, which are flat to the noise floor, and the
-  start burst), plus the one-shot `compute_spectrum` (linear magnitude;
-  UI converts to dB).
+  start burst; levels resampled from an oversampled source such as the
+  384 kHz masters are always measured on block means), plus the one-shot
+  `compute_spectrum` (linear magnitude; UI converts to dB).
 - `pipeline.rs`, `batch.rs` — decode pipeline (`PipelineResult` →
   egui/PNG images; `to_egui_image(crop_sync)` transposes to the published
   orientation, with optional display-only cropping: a segmented,
@@ -112,20 +123,16 @@ Prefer small, incremental changes that keep the app running.
   independent of decoder internals; no binary fixtures in git).
 
 Rip-specific decoding facts (verified): assets are float32 WAV; the
-48 kHz remaster needs no polarity inversion; decoded images need
-rotate90 + horizontal flip for correct orientation; lines are ~8.32 ms
-(≈400 samples at 48 kHz). Catalog slots are ~5.8 s apart with ~550–750
-sync-locked lines per image (not the nominal 512). Inside a segmented
-range a complete picture is 519–534 lines (three ranges on the rip are
-cut short); the rest is leader (none to a fifth of the range), a 20-line
-start burst (a tone at 16 periods per line, not line-locked: its peaks
-also recur 410 samples apart at 48 kHz, close enough to a 400-sample line
-to capture a tracker seeded on it; the sync spike is present throughout)
-and up to 11 blank lines after it. The recording is AC-coupled: a line
-that starts at picture black drifts back toward mid-grey over roughly a
-fifth of the line, so with DC restore off black-background diagrams
-decode with a grey background and a dark strip at the line start. That
-strip is picture; DC restore (default on) flattens the background.
+48 kHz remaster carries negative-going video. Resample each ~8.32 ms line
+(≈400 samples at 48 kHz) to 432 output samples. Transpose the scan and apply
+the catalog entry's published orientation. Color planes arrive red, green,
+then blue. Slots are ~5.8 s apart. The leader, 20-line start burst and
+blank lines lie outside the picture. All 156 complete source frames on this
+rip contain 520–534 detected picture lines with the calibrated defaults.
+Cadence breaks can split off real picture material. The segmenter checks
+the adjacent audio for a complete picture bounded by burst and quiet leader.
+The recording is AC-coupled; DC restoration compensates for within-line
+brightness droop. Residual tape noise and streaks can remain.
 Inter-image gaps
 show as 1.5–4× interval breaks in the sync cadence; the lead-in
 calibration tone sync-locks like an image and must be rejected by

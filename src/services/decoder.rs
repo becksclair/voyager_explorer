@@ -4,6 +4,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
+
+use crate::catalog_render::{render_picture, CatalogPicture, PictureRanges};
 use crate::pipeline::{DecodingPipeline, PipelineResult};
 use crate::sstv::DecoderParams;
 
@@ -48,12 +51,10 @@ impl DecodeOrchestrator {
 
     /// Enqueue a decode request (non-blocking). Returns false when the queue
     /// is full or the worker is gone.
-    #[allow(clippy::too_many_arguments)]
     pub fn request(
         &mut self,
         samples: Arc<[f32]>,
-        start_offset: usize,
-        image_range: Option<Range<usize>>,
+        target: PreviewTarget,
         params: DecoderParams,
         sample_rate: u32,
         max_queue: usize,
@@ -70,8 +71,7 @@ impl DecodeOrchestrator {
             id: self.next_id,
             generation,
             samples,
-            start_offset,
-            image_range,
+            target,
             params,
             sample_rate,
         };
@@ -178,6 +178,31 @@ impl Drop for DecodeOrchestrator {
     }
 }
 
+#[derive(Debug)]
+pub enum PreviewTarget {
+    Window(usize),
+    Frame(Range<usize>),
+    Catalog { picture: CatalogPicture, ranges: PictureRanges },
+}
+
+#[derive(Debug)]
+pub enum PreviewImage {
+    Diagnostic(PipelineResult),
+    Catalog {
+        picture: CatalogPicture,
+        image: image::DynamicImage,
+    },
+}
+
+impl PreviewImage {
+    pub fn pixel_bytes(&self) -> usize {
+        match self {
+            Self::Diagnostic(result) => result.pixels.len(),
+            Self::Catalog { image, .. } => image.as_bytes().len(),
+        }
+    }
+}
+
 /// Request to decode audio samples in background thread.
 #[derive(Debug)]
 pub struct DecodeRequest {
@@ -187,10 +212,7 @@ pub struct DecodeRequest {
     pub generation: u64,
     /// Shared audio buffer (Arc enables zero-copy sharing with worker thread)
     pub samples: Arc<[f32]>,
-    /// Starting sample position for the fallback decode window
-    pub start_offset: usize,
-    /// Detected image range, if the bounds scan found one for this position
-    pub image_range: Option<Range<usize>>,
+    pub target: PreviewTarget,
     /// Decoder parameters (line duration, threshold)
     pub params: DecoderParams,
     /// Sample rate in Hz (needed for samples-per-line calculation)
@@ -204,12 +226,52 @@ pub struct DecodeResult {
     pub id: u64,
     /// Echo of the request's input-state generation
     pub generation: u64,
-    /// Decoded pipeline result (pixels, dimensions, mode), or None on error
-    pub result: Option<PipelineResult>,
+    /// Decoded preview, or None on error.
+    pub result: Option<PreviewImage>,
     /// Time taken to decode (for performance monitoring)
     pub decode_duration: Duration,
     /// Error message if decode failed
     pub error: Option<String>,
+}
+
+fn decode_preview(pipeline: &DecodingPipeline, request: DecodeRequest) -> anyhow::Result<PreviewImage> {
+    let DecodeRequest {
+        samples,
+        target,
+        params,
+        sample_rate,
+        ..
+    } = request;
+    let (range, image_end) = match target {
+        PreviewTarget::Catalog { picture, ranges } => {
+            let params = DecoderParams {
+                sync_lock: true,
+                ..params
+            };
+            // Name the picture: the app shows a repeated message only once.
+            let image = render_picture(&samples, sample_rate, &params, &ranges)
+                .with_context(|| format!("picture {:03} ({})", picture.ordinal, picture.label))?;
+            return Ok(PreviewImage::Catalog { picture, image });
+        }
+        PreviewTarget::Frame(range) => {
+            let max_image_samples = (sample_rate as usize).saturating_mul(60);
+            let end = range.end.min(range.start.saturating_add(max_image_samples));
+            (range.start..end, Some(range.end))
+        }
+        PreviewTarget::Window(start) => {
+            let window_samples = (params.decode_window_secs * sample_rate as f64) as usize;
+            (start..start.saturating_add(window_samples), None)
+        }
+    };
+    let end = range.end.min(samples.len());
+    let samples_slice = samples.get(range.start..end).unwrap_or(&[]);
+    let preroll_len = (sample_rate as f64 * crate::sstv::DC_RESTORE_PREROLL_SECS) as usize;
+    let preroll_start = range.start.saturating_sub(preroll_len);
+    let preroll = samples.get(preroll_start..range.start).unwrap_or(&[]);
+
+    let mut result = pipeline.process_with_preroll(preroll, samples_slice, &params, sample_rate)?;
+    result.segmented_image = image_end == Some(end);
+    Ok(PreviewImage::Diagnostic(result))
 }
 
 /// Spawn a background worker thread for non-blocking SSTV decoding.
@@ -225,40 +287,26 @@ pub fn spawn_decode_worker() -> (Sender<DecodeRequest>, Receiver<DecodeResult>, 
 
         while let Ok(request) = request_rx.recv() {
             let start_time = Instant::now();
-            tracing::debug!("Starting decode for request {}", request.id);
+            let id = request.id;
+            let generation = request.generation;
+            tracing::debug!(id, "Starting decode");
 
-            let (start_offset, end_offset) = if let Some(range) = &request.image_range {
-                // Keep the worker's 60-second limit on detected image ranges.
-                let max_image_samples = (request.sample_rate as usize).saturating_mul(60);
-                (range.start, range.end.min(range.start.saturating_add(max_image_samples)))
-            } else {
-                let window_samples = (request.params.decode_window_secs * request.sample_rate as f64) as usize;
-                (request.start_offset, request.start_offset.saturating_add(window_samples))
-            };
-            let end_offset = end_offset.min(request.samples.len());
-            let samples_slice = request.samples.get(start_offset..end_offset).unwrap_or(&[]);
-            let preroll_len = (request.sample_rate as f64 * crate::sstv::DC_RESTORE_PREROLL_SECS) as usize;
-            let preroll_start = start_offset.saturating_sub(preroll_len);
-            let preroll = request.samples.get(preroll_start..start_offset).unwrap_or(&[]);
-            let segmented_image = request.image_range.is_some_and(|range| range.end == end_offset);
-
-            let result = match pipeline.process_with_preroll(preroll, samples_slice, &request.params, request.sample_rate) {
-                Ok(mut pipeline_result) => {
-                    pipeline_result.segmented_image = segmented_image;
-                    tracing::debug!("Decode successful for request {}", request.id);
+            let result = match decode_preview(&pipeline, request) {
+                Ok(image) => {
+                    tracing::debug!(id, "Decode successful");
                     DecodeResult {
-                        id: request.id,
-                        generation: request.generation,
-                        result: Some(pipeline_result),
+                        id,
+                        generation,
+                        result: Some(image),
                         decode_duration: start_time.elapsed(),
                         error: None,
                     }
                 }
                 Err(e) => {
-                    tracing::error!("Decode failed for request {}: {:#}", request.id, e);
+                    tracing::error!(id, error = %format!("{e:#}"), "Decode failed");
                     DecodeResult {
-                        id: request.id,
-                        generation: request.generation,
+                        id,
+                        generation,
                         result: None,
                         decode_duration: start_time.elapsed(),
                         error: Some(format!("{e:#}")),
@@ -298,27 +346,81 @@ mod tests {
         let image_range = lead..lead + image.len();
 
         let (tx, rx, _handle) = spawn_decode_worker();
-        let request = |id, image_range: Option<Range<usize>>| DecodeRequest {
+        let request = |id, range| DecodeRequest {
             id,
             generation: 0,
             samples: Arc::clone(&samples),
-            start_offset: 0,
-            image_range,
+            target: PreviewTarget::Frame(range),
             params,
             sample_rate,
         };
-        tx.send(request(1, Some(image_range.clone()))).unwrap();
+        tx.send(request(1, image_range.clone())).unwrap();
         // A range running past the buffer is truncated, so it is not a whole image.
-        tx.send(request(2, Some(image_range.start..samples.len() + 1))).unwrap();
+        tx.send(request(2, image_range.start..samples.len() + 1)).unwrap();
 
         let whole = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        let whole = whole.result.expect("image range decodes");
+        let Some(PreviewImage::Diagnostic(whole)) = whole.result else {
+            panic!("expected diagnostic preview");
+        };
         assert!(whole.segmented_image);
         let samples_per_line = (params.line_duration_ms / 1000.0 * sample_rate as f32).round() as usize;
         assert!(whole.height as usize <= image.len() / samples_per_line + 1);
 
         let truncated = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        assert!(!truncated.result.expect("truncated range decodes").segmented_image);
+        assert!(matches!(truncated.result, Some(PreviewImage::Diagnostic(image)) if !image.segmented_image));
+    }
+
+    #[test]
+    fn worker_returns_the_shared_catalog_render() {
+        use crate::audio::WaveformChannel;
+        use crate::catalog::FRAMES_PER_CHANNEL;
+        use crate::catalog_render::catalog_pictures;
+
+        let sample_rate = 48_000;
+        let params = DecoderParams {
+            width: 128,
+            ..DecoderParams::default()
+        };
+        let width = params.width as usize;
+        let picture = catalog_pictures(WaveformChannel::Left)
+            .into_iter()
+            .find(|p| p.first != p.last)
+            .unwrap();
+        let mut samples = Vec::new();
+        let mut bounds = vec![0..0; FRAMES_PER_CHANNEL];
+        for (component, range) in bounds[picture.first..=picture.last].iter_mut().enumerate() {
+            let pixels: Vec<_> = (0..width * 96)
+                .map(|i| ((i % width + i / width + 20 * component) % 192) as u8)
+                .collect();
+            let audio = crate::test_fixtures::encode_image_to_audio(&pixels, width, sample_rate, params.line_duration_ms);
+            let start = samples.len();
+            samples.extend_from_slice(&audio);
+            *range = start..samples.len();
+        }
+        let ranges = picture.ranges(&bounds).unwrap();
+        let expected = render_picture(&samples, sample_rate, &params, &ranges).expect("synthetic triplet renders");
+        let ordinal = picture.ordinal;
+        let (tx, rx, _handle) = spawn_decode_worker();
+        tx.send(DecodeRequest {
+            id: 0,
+            generation: 9,
+            samples: samples.into(),
+            target: PreviewTarget::Catalog { picture, ranges },
+            params: DecoderParams {
+                sync_lock: false,
+                ..params
+            },
+            sample_rate,
+        })
+        .unwrap();
+
+        let result = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(result.generation, 9);
+        let Some(PreviewImage::Catalog { picture, image }) = result.result else {
+            panic!("expected catalog preview: {:?}", result.error);
+        };
+        assert_eq!(picture.ordinal, ordinal);
+        assert_eq!(image, expected);
     }
 
     #[test]
@@ -328,7 +430,14 @@ mod tests {
 
         let samples: Arc<[f32]> = vec![0.0f32; 16].into();
         for generation in [3, 7] {
-            assert!(worker.request(Arc::clone(&samples), 0, None, DecoderParams::default(), 48_000, 4, generation));
+            assert!(worker.request(
+                Arc::clone(&samples),
+                PreviewTarget::Window(0),
+                DecoderParams::default(),
+                48_000,
+                4,
+                generation
+            ));
         }
         assert_eq!(worker.newest_pending_generation(), Some(7));
 
@@ -345,7 +454,7 @@ mod tests {
         let mut worker = DecodeOrchestrator::new();
         // Far too short for one scan line.
         let samples: Arc<[f32]> = vec![0.0f32; 16].into();
-        assert!(worker.request(samples, 0, None, DecoderParams::default(), 48_000, 4, 0));
+        assert!(worker.request(samples, PreviewTarget::Window(0), DecoderParams::default(), 48_000, 4, 0));
 
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut results = Vec::new();
@@ -362,7 +471,7 @@ mod tests {
     fn uncollected_result_reads_as_unresponsive_until_polled() {
         let mut worker = DecodeOrchestrator::new();
         let samples: Arc<[f32]> = vec![0.0f32; 16].into();
-        assert!(worker.request(samples, 0, None, DecoderParams::default(), 48_000, 4, 0));
+        assert!(worker.request(samples, PreviewTarget::Window(0), DecoderParams::default(), 48_000, 4, 0));
 
         // The caller stalls past the timeout without polling.
         let timeout = Duration::from_millis(50);

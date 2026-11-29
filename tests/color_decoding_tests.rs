@@ -7,6 +7,7 @@ fn test_pseudocolor_decoding_logic() {
         line_duration_ms: 10.0,
         sync_lock: false, // plain level lines, no sync structure
         dc_restore: false,
+        invert: false,
         mode: DecoderMode::PseudoColor,
         ..Default::default()
     };
@@ -23,9 +24,13 @@ fn test_pseudocolor_decoding_logic() {
 
     let pixels = decoder.decode(&samples, &params, sample_rate).expect("Decode failed");
 
-    assert_eq!(pixels.len(), 512 * 3, "Should produce exactly one line of RGB pixels");
+    assert_eq!(
+        pixels.len(),
+        params.effective_width() * 3,
+        "Should produce exactly one line of RGB pixels"
+    );
 
-    for i in 0..512 {
+    for i in 0..params.effective_width() {
         let r = pixels[i * 3];
         let g = pixels[i * 3 + 1];
         let b = pixels[i * 3 + 2];
@@ -44,6 +49,7 @@ fn test_pseudocolor_partial_lines() {
         line_duration_ms: 10.0,
         sync_lock: false,
         dc_restore: false,
+        invert: false,
         mode: DecoderMode::PseudoColor,
         ..Default::default()
     };
@@ -54,7 +60,11 @@ fn test_pseudocolor_partial_lines() {
     let samples = vec![1.0; samples_per_line * 4];
     let pixels = decoder.decode(&samples, &params, sample_rate).expect("Decode failed");
 
-    assert_eq!(pixels.len(), 512 * 3, "Should produce exactly one line of RGB pixels");
+    assert_eq!(
+        pixels.len(),
+        params.effective_width() * 3,
+        "Should produce exactly one line of RGB pixels"
+    );
 }
 
 #[test]
@@ -66,6 +76,7 @@ fn test_pseudocolor_preserves_gray_levels() {
         line_duration_ms: 10.0,
         sync_lock: false,
         dc_restore: false,
+        invert: false,
         mode: DecoderMode::PseudoColor,
         ..Default::default()
     };

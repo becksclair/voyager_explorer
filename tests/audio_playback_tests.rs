@@ -82,7 +82,7 @@ fn test_decoding_produces_consistent_output() {
     assert_eq!(pixels1, pixels2, "Decoder should be deterministic");
 
     // Should have reasonable number of lines
-    let num_lines = pixels1.len() / 512;
+    let num_lines = pixels1.len() / params.effective_width();
     assert!(num_lines > 10, "Should produce at least 10 lines, got {}", num_lines);
 
     // Should have meaningful content (not all black or all white)
@@ -306,8 +306,8 @@ fn test_parameter_variation_affects_output() {
         .expect("Long duration decode should succeed");
 
     // Different line durations should produce different number of lines
-    let lines_short = pixels_short.len() / 512;
-    let lines_long = pixels_long.len() / 512;
+    let lines_short = pixels_short.len() / params_short.effective_width();
+    let lines_long = pixels_long.len() / params_long.effective_width();
 
     assert_ne!(
         lines_short, lines_long,

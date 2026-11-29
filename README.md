@@ -12,7 +12,7 @@ slides — decoded from the real signal.
   alignment (time-domain spike/falling-edge detection with slant
   correction and phase re-acquisition across image boundaries), inverse
   high-pass DC restoration for AC-coupled recordings, anti-aliased
-  resampling to 512 px lines, percentile contrast stretch with polarity
+  resampling to 432 samples per scan line, percentile contrast stretch with polarity
   and gamma controls. Validated against the record's calibration circle
   and published reference decodes.
 - **Plays the audio** (rodio, optional `audio_playback` feature, on by
@@ -43,6 +43,37 @@ cargo build --release                # optimized build
 cargo test                           # full test suite
 cargo test --no-default-features     # without audio deps (CI/sandboxes)
 ```
+
+### Full stereo catalog
+
+Open the complete image-side WAV in the desktop app. Once the selected channel
+has been scanned, **Catalog** displays each published picture with its title.
+Use Previous, Next, the picture selector, or the waveform. The left channel
+contains pictures 001–054 and the right contains 055–116. Seeking to any
+member of a color triplet displays the registered RGB composite. **Export
+Current Image…** saves the same catalog pixels shown in the preview.
+
+To render all 116 pictures into a new directory and run the local full-rip
+regressions:
+
+```bash
+cargo run --release -- catalog --input assets/golden_record_stereo_48k.wav --output voyager-pictures
+just verify-catalog
+```
+
+The numbered PNGs contain 96 monochrome images and 20 recorded in RGB. Some
+original photographs reproduced online are in color even though the record
+contains only a single monochrome plane. The opt-in test checks every
+picture's dimensions, channel count and spatial block averages against the
+reviewed 48 kHz render. It also measures the calibration circle and checks
+color order against the solar spectrum. The reference WAV's SHA-256 is
+`04048a1bd4450c384b22f0e0e6b533dd75d0e3a3099c4a360e86fe75da416515`.
+
+`segment --decode-dir DIR --color` remains available for inspecting the
+individual scan planes, borders and registration. For excerpts, the desktop
+app can display a single frame or a window at the playhead. Mono side files and stereo files with identical channels
+also use this diagnostic view because a single recorded signal does not identify
+which half of the published catalog it contains.
 
 Decode a window of real record audio from the command line:
 

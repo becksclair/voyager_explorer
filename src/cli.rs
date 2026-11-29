@@ -17,6 +17,15 @@ use crate::sstv::{DecoderMode, DecoderParams};
 
 #[derive(Subcommand)]
 pub enum DiagnosticsCommand {
+    /// Render all 116 upright, cropped pictures from the full stereo record
+    Catalog {
+        #[arg(short, long)]
+        input: PathBuf,
+        /// New destination directory for the complete catalog
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+
     /// Decode a time window of a WAV file to a PNG image
     Decode {
         #[arg(short, long)]
@@ -34,13 +43,13 @@ pub enum DiagnosticsCommand {
         #[arg(short, long, value_enum, default_value_t = ChannelArg::Left)]
         channel: ChannelArg,
         /// Image width in pixels
-        #[arg(long, default_value_t = 512)]
+        #[arg(long, default_value_t = crate::sstv::VOYAGER_SCAN_WIDTH)]
         width: u32,
         /// Scan line duration in milliseconds
         #[arg(long, default_value_t = 8.32)]
         line_ms: f32,
-        /// Invert brightness polarity (rip-dependent)
-        #[arg(long, default_value_t = false)]
+        /// Invert the negative-going video of the 48 kHz rip. Use --invert=false for positive video.
+        #[arg(long, default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
         invert: bool,
         /// Gamma applied after normalization
         #[arg(long, default_value_t = 1.0)]
@@ -171,10 +180,10 @@ pub enum DiagnosticsCommand {
         #[arg(long, default_value_t = false)]
         color: bool,
         /// Image width in pixels (decode)
-        #[arg(long, default_value_t = 512)]
+        #[arg(long, default_value_t = crate::sstv::VOYAGER_SCAN_WIDTH)]
         width: u32,
-        /// Invert brightness polarity (decode, rip-dependent)
-        #[arg(long, default_value_t = false)]
+        /// Invert the negative-going video of the 48 kHz rip. Use --invert=false for positive video.
+        #[arg(long, default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = clap::ArgAction::Set)]
         invert: bool,
         /// Gamma applied after normalization (decode)
         #[arg(long, default_value_t = 1.0)]
@@ -253,6 +262,7 @@ fn load_window(input: &PathBuf, start: f64, duration: Option<f64>, channel: Chan
 
 pub fn run(command: DiagnosticsCommand) -> Result<()> {
     match command {
+        DiagnosticsCommand::Catalog { input, output } => export_catalog(&input, &output)?,
         DiagnosticsCommand::Decode {
             input,
             start,
@@ -658,6 +668,49 @@ pub fn run(command: DiagnosticsCommand) -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// Publish the complete two-channel catalog after all pictures render.
+fn export_catalog(input: &std::path::Path, output: &std::path::Path) -> Result<()> {
+    use crate::catalog_render::{catalog_pictures, render_picture};
+    use std::fs;
+
+    let reader = WavReader::from_file(input)?;
+    anyhow::ensure!(
+        reader.has_distinct_stereo_channels(),
+        "catalog export requires two distinct stereo channels"
+    );
+    match fs::symlink_metadata(output) {
+        Ok(_) => anyhow::bail!("catalog destination already exists: {}", output.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new().prefix(".voyager-catalog-").tempdir_in(parent)?;
+    let params = DecoderParams::default();
+    for channel in [WaveformChannel::Left, WaveformChannel::Right] {
+        let samples = reader.get_samples(channel);
+        let bounds: Vec<_> = find_image_bounds(samples, reader.sample_rate, &Default::default())
+            .into_iter()
+            .map(|b| b.start_sample..b.end_sample)
+            .collect();
+        for picture in catalog_pictures(channel) {
+            let ranges = picture.ranges(&bounds).with_context(|| format!("{channel:?} channel"))?;
+            let image = render_picture(samples, reader.sample_rate, &params, &ranges)
+                .with_context(|| format!("picture {} ({})", picture.ordinal, picture.label))?;
+            let name = format!("{:03}_{}.png", picture.ordinal, slugify(picture.label));
+            image
+                .save(staging.path().join(&name))
+                .with_context(|| format!("writing {name}"))?;
+        }
+    }
+    renamore::rename_exclusive(staging.path(), output).with_context(|| format!("publishing catalog to {}", output.display()))?;
+    println!("Exported 116 catalog pictures to {}", output.display());
     Ok(())
 }
 

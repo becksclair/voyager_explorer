@@ -7,9 +7,13 @@
 //! inter-sync interval exceeds `gap_factor` times the median interval; runs
 //! of consecutive in-cadence lines between breaks become image candidates,
 //! and runs shorter than `min_lines` (boundary junk, leaders) are dropped.
+//! Cleanup can restore a discarded fragment or move an estimated division
+//! between fused images when the wider audio confirms a complete picture.
 
 use super::classify::{classify_segments, ClassifyParams, SegmentLabel};
-use super::sync::{detect_line_syncs, interval_summary, SyncParams};
+use super::picture::{find_picture_on_syncs, MIN_WHOLE_PICTURE_ROWS, TRAILING_LEADER_ROWS};
+use super::sync::{detect_line_syncs, interval_summary, track_line_syncs, SyncParams};
+use std::ops::Range;
 
 #[derive(Debug, Clone)]
 pub struct SegmentImagesParams {
@@ -31,7 +35,8 @@ pub struct SegmentImagesParams {
     /// Repair false splits and fused runs against the median run length
     /// (needs at least [`MIN_RUNS_FOR_CLEANUP`] runs to establish it): two
     /// adjacent short runs whose combined span fits one slot are merged; a
-    /// run spanning k slots is split at its weakest cadence points.
+    /// run spanning k slots is split at its weakest cadence points. A cut
+    /// through a picture can be moved when nearby audio completes it.
     pub cleanup: bool,
     /// Maximum silence between two runs for them to be merge candidates,
     /// in seconds.
@@ -62,7 +67,8 @@ impl Default for SegmentImagesParams {
 pub struct ImageBounds {
     pub start_sample: usize,
     /// Exclusive end: one median line period past the final sync, clamped to
-    /// the buffer, so the last scan line is included.
+    /// the buffer, so the last scan line is included. A repaired range can
+    /// also end at a tracked line boundary in the trailing leader.
     pub end_sample: usize,
     pub start_secs: f64,
     pub end_secs: f64,
@@ -75,9 +81,8 @@ pub struct ImageBounds {
 
 /// Find per-image sample ranges in `samples` from sync-cadence breaks.
 ///
-/// Returns bounds in time order. A fused run (two images with no detectable
-/// gap) is reported as a single low-confidence bounds entry rather than
-/// guessed apart.
+/// Returns bounds in time order. Cleanup first estimates any fused cuts and
+/// then checks adjacent audio for pictures cut short by cadence detection.
 pub fn find_image_bounds(samples: &[f32], sample_rate: u32, params: &SegmentImagesParams) -> Vec<ImageBounds> {
     let syncs = detect_line_syncs(samples, sample_rate, &params.sync);
     let Some(summary) = interval_summary(&syncs, sample_rate) else {
@@ -99,42 +104,181 @@ pub fn find_image_bounds(samples: &[f32], sample_rate: u32, params: &SegmentImag
     runs.retain(|run| run.len() >= params.min_lines.max(2));
     runs.retain(|run| !params.filter_tones || !is_mostly_tone(samples, sample_rate, run));
 
-    if params.cleanup && runs.len() >= MIN_RUNS_FOR_CLEANUP {
+    let cleanup = params.cleanup && runs.len() >= MIN_RUNS_FOR_CLEANUP;
+    let mut fused_cuts = Vec::new();
+    if cleanup {
         let merge_gap = (params.merge_gap_secs as f64 * sample_rate as f64) as usize;
         runs = merge_false_splits(runs, merge_gap);
-        runs = split_fused_runs(runs);
+        runs = split_fused_runs(runs, &mut fused_cuts);
         // Split parts are not re-checked against min_lines by construction;
         // drop anything too short to summarize.
         runs.retain(|run| run.len() >= 2);
     }
 
-    runs.into_iter()
+    let mut bounds: Vec<_> = runs
+        .into_iter()
         .map(|run| {
-            let run = run.as_slice();
             // Per-run median is more faithful than the global one when tape
             // speed drifts across the file.
-            let run_summary = interval_summary(run, sample_rate).expect("run has >= 2 syncs");
+            let run_summary = interval_summary(&run, sample_rate).expect("run has >= 2 syncs");
+            let period = run_summary.median_samples;
             let start_sample = run[0];
-            let end_sample = (*run.last().unwrap() + run_summary.median_samples.round() as usize).min(samples.len());
-            // Lines = intervals + the final line after the last sync.
-            let line_count = run.len();
-            let confidence = if params.expected_lines == 0 {
-                1.0
-            } else {
-                let ratio = line_count as f32 / params.expected_lines as f32;
-                (1.0 - (ratio - 1.0).abs()).clamp(0.0, 1.0)
-            };
-            ImageBounds {
-                start_sample,
-                end_sample,
-                start_secs: start_sample as f64 / sample_rate as f64,
-                end_secs: end_sample as f64 / sample_rate as f64,
-                line_count,
-                median_interval_samples: run_summary.median_samples,
-                confidence,
-            }
+            let end_sample = (*run.last().unwrap() + period.round() as usize).min(samples.len());
+            image_bounds(start_sample..end_sample, run.len(), period, sample_rate, params)
         })
-        .collect()
+        .collect();
+    if cleanup {
+        recover_picture_edges(samples, sample_rate, params, &syncs, &fused_cuts, &mut bounds);
+    }
+    bounds
+}
+
+fn image_bounds(
+    range: Range<usize>,
+    line_count: usize,
+    median_interval_samples: f64,
+    sample_rate: u32,
+    params: &SegmentImagesParams,
+) -> ImageBounds {
+    let confidence = if params.expected_lines == 0 {
+        1.0
+    } else {
+        let ratio = line_count as f32 / params.expected_lines as f32;
+        (1.0 - (ratio - 1.0).abs()).clamp(0.0, 1.0)
+    };
+    ImageBounds {
+        start_sample: range.start,
+        end_sample: range.end,
+        start_secs: range.start as f64 / sample_rate as f64,
+        end_secs: range.end as f64 / sample_rate as f64,
+        line_count,
+        median_interval_samples,
+        confidence,
+    }
+}
+
+/// Search part of the neighboring leader or discarded sync fragments for
+/// video that crosses a tentative edge. Require the expanded picture to
+/// contain the original partial picture and fit between a burst and leader.
+fn recover_picture_edges(
+    samples: &[f32],
+    sample_rate: u32,
+    params: &SegmentImagesParams,
+    detected: &[usize],
+    fused_cuts: &[usize],
+    bounds: &mut [ImageBounds],
+) {
+    // Bound the search to less than half a picture on each side. Retain some
+    // leader after the last row so the preview can still measure its floor.
+    const SEARCH_ROWS: usize = 200;
+    const BURST_AND_BLANK_ROWS: usize = 40;
+    const EDGE_SLOP_ROWS: usize = 3;
+
+    let probe = |range: Range<usize>, require_whole| {
+        let start = range.start;
+        let audio = &samples[range];
+        let syncs = track_line_syncs(audio, sample_rate, &params.sync);
+        let picture = find_picture_on_syncs(audio, &syncs, require_whole)?;
+        let sample_range = start + syncs[picture.start]..start + syncs[picture.end];
+        Some((picture, sample_range, syncs))
+    };
+    let update = |bound: &mut ImageBounds, range: Range<usize>| {
+        let first = detected.partition_point(|&sync| sync < range.start);
+        let end = detected.partition_point(|&sync| sync < range.end);
+        let period = interval_summary(&detected[first..end], sample_rate)
+            .map_or(bound.median_interval_samples, |summary| summary.median_samples);
+        *bound = image_bounds(range, end - first, period, sample_rate, params);
+    };
+
+    for i in 0..bounds.len() {
+        let bound = &bounds[i];
+        let period = bound.median_interval_samples.round() as usize;
+        let limit = SEARCH_ROWS * period;
+        let slop = EDGE_SLOP_ROWS * period;
+        let original = bound.start_sample..bound.end_sample;
+        let previous = i.checked_sub(1).and_then(|i| bounds.get(i));
+        let next = bounds.get(i + 1);
+        let fused_before = previous.is_some() && fused_cuts.binary_search(&original.start).is_ok();
+        let fused_after = next.is_some_and(|next| fused_cuts.binary_search(&next.start_sample).is_ok());
+        let mut expanded = original.clone();
+        let left_limit = previous.map_or(0, |b| if fused_before { b.start_sample } else { b.end_sample });
+        let right_limit = next.map_or(samples.len(), |b| if fused_after { b.end_sample } else { b.start_sample });
+        let left = left_limit.max(original.start.saturating_sub(limit));
+        let right = right_limit.min(original.end + limit);
+        if left + TRAILING_LEADER_ROWS * period > original.start && right < original.end + TRAILING_LEADER_ROWS * period {
+            continue;
+        }
+        let Some((partial, partial_samples, _)) = probe(original.clone(), false) else {
+            continue;
+        };
+        if partial.len() >= MIN_WHOLE_PICTURE_ROWS {
+            continue;
+        }
+        if partial_samples.start <= original.start + slop {
+            expanded.start = left.min(original.start);
+        }
+        if partial_samples.end + slop >= original.end {
+            expanded.end = right.max(original.end);
+        }
+        if expanded == original {
+            continue;
+        }
+        let Some((whole, whole_samples, syncs)) = probe(expanded.clone(), true) else {
+            continue;
+        };
+        if whole_samples.start > partial_samples.start + slop || whole_samples.end + slop < partial_samples.end {
+            continue;
+        }
+
+        let mut repaired = original.clone();
+        if whole_samples.start + slop < original.start {
+            repaired.start = if fused_before {
+                expanded.start + syncs[whole.start.saturating_sub(BURST_AND_BLANK_ROWS)]
+            } else {
+                expanded.start
+            };
+        }
+        if whole_samples.end > original.end + slop {
+            repaired.end = expanded.start + syncs[whole.end + TRAILING_LEADER_ROWS];
+        }
+        if repaired.start < left_limit || repaired.end > right_limit {
+            continue;
+        }
+
+        // A moved fused cut must leave the neighboring picture and its
+        // framing in the neighbor's range.
+        let previous_trim = if let Some(previous) = previous.filter(|b| repaired.start < b.end_sample) {
+            let Some((rows, picture, _)) = probe(previous.start_sample..previous.end_sample, false) else {
+                continue;
+            };
+            if rows.len() < MIN_WHOLE_PICTURE_ROWS || picture.end + TRAILING_LEADER_ROWS * period > repaired.start {
+                continue;
+            }
+            Some(previous.start_sample..repaired.start)
+        } else {
+            None
+        };
+        let next_trim = if let Some(next) = next.filter(|b| repaired.end > b.start_sample) {
+            let Some((rows, picture, _)) = probe(next.start_sample..next.end_sample, false) else {
+                continue;
+            };
+            if rows.len() < MIN_WHOLE_PICTURE_ROWS || repaired.end + BURST_AND_BLANK_ROWS * period > picture.start {
+                continue;
+            }
+            Some(repaired.end..next.end_sample)
+        } else {
+            None
+        };
+        if let Some(range) = previous_trim {
+            update(&mut bounds[i - 1], range);
+        }
+        if let Some(range) = next_trim {
+            update(&mut bounds[i + 1], range);
+        }
+        if repaired != original {
+            update(&mut bounds[i], repaired);
+        }
+    }
 }
 
 /// Median run length in lines. Caller guarantees `runs` is non-empty.
@@ -168,7 +312,7 @@ fn merge_false_splits(runs: Vec<Vec<usize>>, merge_gap_samples: usize) -> Vec<Ve
 /// Split runs spanning multiple image slots (images so close together that
 /// no cadence break separates them). Each split lands on the run's weakest
 /// cadence point near the expected slot boundary.
-fn split_fused_runs(runs: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
+fn split_fused_runs(runs: Vec<Vec<usize>>, fused_cuts: &mut Vec<usize>) -> Vec<Vec<usize>> {
     let slot = median_run_lines(&runs);
     let mut out: Vec<Vec<usize>> = Vec::with_capacity(runs.len());
     for run in runs {
@@ -199,6 +343,7 @@ fn split_fused_runs(runs: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
         let mut prev = 0usize;
         for cut in cuts {
             out.push(run[prev..cut].to_vec());
+            fused_cuts.push(run[cut]);
             prev = cut;
         }
         out.push(run[prev..].to_vec());
@@ -275,6 +420,105 @@ mod tests {
             "halves should merge into ~252 lines, got {}",
             rejoined.line_count
         );
+    }
+
+    #[derive(Clone, Copy)]
+    enum Line {
+        Leader,
+        Burst,
+        Picture,
+    }
+
+    const PERIOD: usize = 400;
+    const PICTURE: usize = 525;
+
+    /// Deterministic noise in [-1, 1].
+    struct Noise(u32);
+
+    impl Noise {
+        fn next(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (self.0 >> 8) as f32 / (1 << 23) as f32 - 1.0
+        }
+    }
+
+    /// Append lines as they are on the record: a sync spike and its falling
+    /// edge, then flat leader, burst tone or picture.
+    fn push_lines(audio: &mut Vec<f32>, noise: &mut Noise, kind: Line, count: usize) {
+        for row in 0..count {
+            for i in 0..PERIOD {
+                let t = i as f32 / PERIOD as f32;
+                audio.push(match (i, kind) {
+                    (0..12, _) => 1.0,
+                    (12..24, _) => -0.8,
+                    (_, Line::Leader) => 0.1 + 0.0001 * noise.next(),
+                    (_, Line::Burst) => 0.1 + 0.05 * (std::f32::consts::TAU * (16.0 * t + 0.13 * row as f32)).sin(),
+                    (_, Line::Picture) => 0.1 + 0.05 * (t - 0.5).clamp(-0.2, 0.2) + 0.0006 * noise.next(),
+                });
+            }
+        }
+    }
+
+    /// Append one frame and the silence after it. `dropout` loses the syncs
+    /// of two picture lines, starting at that line.
+    fn push_frame(audio: &mut Vec<f32>, noise: &mut Noise, dropout: Option<usize>) {
+        push_lines(audio, noise, Line::Leader, 40);
+        push_lines(audio, noise, Line::Burst, 20);
+        push_lines(audio, noise, Line::Leader, 10);
+        let before = dropout.unwrap_or(PICTURE);
+        push_lines(audio, noise, Line::Picture, before);
+        if dropout.is_some() {
+            audio.extend(std::iter::repeat_n(0.1, 2 * PERIOD));
+            push_lines(audio, noise, Line::Picture, PICTURE - 2 - before);
+        }
+        push_lines(audio, noise, Line::Leader, 60);
+        audio.extend(std::iter::repeat_n(0.1, 1000));
+    }
+
+    #[test]
+    fn restores_the_end_of_a_picture_cut_off_by_a_dropout() {
+        // A dropout 430 lines into the third picture breaks the cadence. The
+        // 153 lines after it are too few to count as an image and are dropped,
+        // which leaves that frame without the end of its picture.
+        let mut noise = Noise(1);
+        let mut audio = Vec::new();
+        for frame in 0..6 {
+            push_frame(&mut audio, &mut noise, (frame == 2).then_some(430));
+        }
+        let lines = |b: &ImageBounds| (b.end_sample - b.start_sample) / PERIOD;
+        // Tone classification is not under test and takes most of the time.
+        let params = SegmentImagesParams {
+            filter_tones: false,
+            ..SegmentImagesParams::default()
+        };
+
+        let cut = find_image_bounds(
+            &audio,
+            RATE,
+            &SegmentImagesParams {
+                cleanup: false,
+                ..params.clone()
+            },
+        );
+        assert_eq!(cut.len(), 6, "{cut:?}");
+        assert_eq!(lines(&cut[2]), 500);
+
+        // Leader, burst and blank lines, the whole picture, and the trailing
+        // leader that confirms it.
+        let bounds = find_image_bounds(&audio, RATE, &params);
+        assert_eq!(bounds.len(), 6, "{bounds:?}");
+        assert_eq!(bounds[2].start_sample, cut[2].start_sample);
+        assert!(
+            lines(&bounds[2]).abs_diff(70 + PICTURE + 16) <= 1,
+            "expected the picture and 16 leader lines, got {} lines",
+            lines(&bounds[2])
+        );
+        for i in [0, 1, 3, 4, 5] {
+            assert_eq!(
+                (bounds[i].start_sample, bounds[i].end_sample),
+                (cut[i].start_sample, cut[i].end_sample)
+            );
+        }
     }
 
     #[test]

@@ -314,7 +314,7 @@ fn content_rows(rows: usize) -> std::ops::Range<usize> {
 /// and then recovers smoothly with no second edge, and photographs carry
 /// ordinary picture content in the same columns.
 /// Non-empty and within `0..width` for every `width >= 1`.
-fn display_crop_cols(width: usize) -> std::ops::Range<usize> {
+pub(crate) fn display_crop_cols(width: usize) -> std::ops::Range<usize> {
     let lo = width * 9 / 100;
     let hi = ((width * 89) / 100).max(lo + 1).min(width);
     lo..hi
@@ -424,7 +424,7 @@ fn picture_rows_prior_lag(
 /// Row offsets of the green and blue planes relative to the red plane,
 /// from 2D NCC over the planes' registration blocks (anchored locally to
 /// `picture_rows` when unclipped picture edges are available).
-fn registration_lags<T: Copy + Into<f64>>(
+pub(crate) fn registration_lags<T: Copy + Into<f64>>(
     planes: [&[T]; 3],
     picture_rows: &[Option<std::ops::Range<usize>>; 3],
     width: usize,

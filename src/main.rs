@@ -12,6 +12,7 @@ pub mod audio;
 pub mod audio_state;
 pub mod batch;
 pub mod catalog;
+pub mod catalog_render;
 pub mod cli;
 pub mod config;
 pub mod error;

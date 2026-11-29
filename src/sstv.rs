@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use realfft::{RealFftPlanner, RealToComplex};
 
-use crate::analysis::picture::find_picture_rows;
+use crate::analysis::picture::find_picture_rows_resampled;
 use crate::analysis::sync::{interval_summary, track_line_syncs, SyncParams};
 use crate::error::{DecoderError, Result, VoyagerError};
 
@@ -12,27 +12,25 @@ use crate::error::{DecoderError, Result, VoyagerError};
 const TARGET_FREQ_HZ: f32 = 1200.0;
 /// FFT chunk size for frequency analysis
 const CHUNK_SIZE: usize = 2048;
-/// Measured AC-coupling high-pass corner of the Golden Record audio chain (Hz).
-/// Matches the exponential droop and zero-crossing overshoot measured on pure-
-/// black diagram lines across both the 48 kHz remaster and 384 kHz masters.
+/// Output pixels per scan line, calibrated against the circle on the 48 kHz rip.
+pub const VOYAGER_SCAN_WIDTH: u32 = 432;
+/// Effective high-pass corner (Hz) for restoring the Golden Record's
+/// AC-coupled picture signal. Chosen from the droop and overshoot on diagram
+/// scan lines in the 48 kHz remaster and 384 kHz masters.
 const DC_RESTORE_CUTOFF_HZ: f64 = 100.0;
-/// Low-frequency leak corner (Hz) bounding the inverse filter's DC gain to
-/// `(cutoff / leak)^2 = 25x` so transients settle within about four scan lines
-/// (each line roughly halves them) and sub-frame turntable rumble is not
-/// amplified. Windowed callers pass [`DC_RESTORE_PREROLL_SECS`] of preceding
-/// audio so the filter opens in steady state; standalone slices warm up on
-/// their first two contiguous scan lines.
+/// Stabilization corner (Hz) bounding the inverse filter's DC gain to 25x
+/// when there is no blanking reference.
 const DC_RESTORE_LEAK_HZ: f64 = 20.0;
+/// With a blanking reference to remove residual DC, a lower stabilization
+/// corner preserves more of the flat fields in the Golden Record pictures.
+const BLANKING_LEAK_HZ: f64 = 10.0;
 /// Pre-roll duration (seconds) fed into [`restore_dc_with_preroll`] before a
-/// windowed slice so the 20 Hz leak pole settles to `< 0.02%` before line 0.
-pub const DC_RESTORE_PREROLL_SECS: f64 = 0.1;
+/// windowed slice so the 10 Hz leak transient settles before the first line.
+pub const DC_RESTORE_PREROLL_SECS: f64 = 0.2;
 /// Shortest pre-roll (seconds) the decoder warms the filter on: about three
-/// time constants of the leak pole. A window that opens closer than this to
-/// the start of its buffer has less, and the filter would start almost from
-/// rest (with 1-40 samples, line 0 of a mid-picture window is 10-24% of the
-/// level range off on the 48 kHz excerpt, against under 5% for the two-line
-/// warm-up), so it warms up as a standalone slice does.
-const DC_RESTORE_MIN_PREROLL_SECS: f64 = 0.03;
+/// time constants of the leak pole. With less preceding audio the decoder
+/// uses the first two contiguous lines as its warm-up signal.
+const DC_RESTORE_MIN_PREROLL_SECS: f64 = 0.06;
 
 /// Pixels from one decode, with what the display crop needs to know about it.
 pub(crate) struct DecodedFrame {
@@ -40,7 +38,7 @@ pub(crate) struct DecodedFrame {
     /// Line segmentation used detected syncs, not the fixed-period fallback.
     pub sync_locked: bool,
     /// Rows holding the picture, when the detector could tell (see
-    /// [`find_picture_rows`]).
+    /// [`crate::analysis::find_picture_rows`]).
     pub picture_rows: Option<Range<usize>>,
 }
 
@@ -71,16 +69,15 @@ pub struct DecoderParams {
     pub gamma: f32,
     /// Align lines to detected sync edges instead of fixed-period slicing.
     pub sync_lock: bool,
-    /// Compensate the recording chain's AC-coupling droop with a stabilized
-    /// inverse high-pass filter so uniform dark/light regions hold their level
-    /// across each scan line.
+    /// Compensate the recording chain's AC-coupling droop and use the
+    /// blanking level as a reference on sync-locked grayscale decodes.
     pub dc_restore: bool,
     /// Live-decode window length in seconds (used by the decode worker to
     /// slice around the playback position, not by `decode` itself).
     pub decode_window_secs: f64,
     pub mode: DecoderMode,
-    /// Image width in pixels. Default is 512, which matches the Voyager spacecraft
-    /// imaging system's standard frame width used for transmitting planetary imagery.
+    /// Output pixels per scan line. The default gives the calibration circle
+    /// the correct aspect ratio on the 48 kHz rip.
     pub width: u32,
 }
 
@@ -97,13 +94,13 @@ impl Default for DecoderParams {
     fn default() -> Self {
         Self {
             line_duration_ms: 8.32,
-            invert: false,
+            invert: true,
             gamma: 1.0,
             sync_lock: true,
             dc_restore: true,
             decode_window_secs: 2.0,
             mode: DecoderMode::Grayscale,
-            width: 512,
+            width: VOYAGER_SCAN_WIDTH,
         }
     }
 }
@@ -278,7 +275,7 @@ impl SstvDecoder {
     /// # Returns
     ///
     /// Grayscale pixels (0-255) in row-major order, `params.width` pixels
-    /// wide (default 512). In PseudoColor mode, returns RGB pixels (3 bytes per pixel).
+    /// wide. In PseudoColor mode, returns RGB pixels (3 bytes per pixel).
     ///
     /// # Errors
     ///
@@ -481,42 +478,49 @@ impl SstvDecoder {
         let (levels, picture_rows) = if params.dc_restore {
             let picture_rows = if want_picture_rows {
                 let raw_levels = resample_ranges(samples, 0);
-                find_picture_rows(&raw_levels, width)
+                find_picture_rows_resampled(&raw_levels, width, samples_per_line)
             } else {
                 None
             };
             // Lines are read back only up to the last one decoded, and a
             // whole-file decode stops at `max_lines`, well short of the buffer.
             let decoded_end = line_ranges.last().map_or(0, |range| range.end);
-            let min_preroll = ((DC_RESTORE_MIN_PREROLL_SECS * sample_rate as f64) as usize).max(1);
-            let (restored, base) = if preroll.len() >= min_preroll {
-                (restore_dc_with_preroll(preroll, &samples[..decoded_end], sample_rate), 0)
+            let use_blanking = sync_locked && params.mode == DecoderMode::Grayscale;
+            let leak_hz = if use_blanking { BLANKING_LEAK_HZ } else { DC_RESTORE_LEAK_HZ };
+            let warmup_scale = BLANKING_LEAK_HZ / leak_hz;
+            let min_preroll = (DC_RESTORE_MIN_PREROLL_SECS * warmup_scale * sample_rate as f64) as usize;
+            let restore =
+                |warmup, repeats, signal| restore_dc_with_repeated_warmup(warmup, repeats, signal, sample_rate, leak_hz);
+            let (mut restored, base) = if preroll.len() >= min_preroll.max(1) {
+                (restore(preroll, 1, &samples[..decoded_end]), 0)
             } else if line_ranges.len() >= 2 && line_ranges[1].start == line_ranges[0].end {
                 // No usable pre-roll: warm up on two contiguous opening lines
-                // (one full 60 Hz hum cycle so alternating-line hum cancels out)
+                // (the sync pulse width alternates on successive lines)
                 // repeated across `DC_RESTORE_PREROLL_SECS`.
                 let base = line_ranges[0].start;
                 let pair = &samples[base..line_ranges[1].end];
                 let repeats = if pair.is_empty() {
                     0
                 } else {
-                    ((DC_RESTORE_PREROLL_SECS * sample_rate as f64) / pair.len() as f64)
+                    ((DC_RESTORE_PREROLL_SECS * warmup_scale * sample_rate as f64) / pair.len() as f64)
                         .ceil()
                         .clamp(1.0, 16.0) as usize
                 };
-                (
-                    restore_dc_with_repeated_warmup(pair, repeats, &samples[base..decoded_end], sample_rate),
-                    base,
-                )
+                (restore(pair, repeats, &samples[base..decoded_end]), base)
             } else {
                 // No pair to warm up on either: whatever pre-roll there is
                 // still beats starting from rest.
-                (restore_dc_with_preroll(preroll, &samples[..decoded_end], sample_rate), 0)
+                (restore(preroll, usize::from(!preroll.is_empty()), &samples[..decoded_end]), 0)
             };
+            if use_blanking {
+                reference_to_blanking(&mut restored, &line_ranges, base);
+            }
             (resample_ranges(&restored, base), picture_rows)
         } else {
             let levels = resample_ranges(samples, 0);
-            let picture_rows = want_picture_rows.then(|| find_picture_rows(&levels, width)).flatten();
+            let picture_rows = want_picture_rows
+                .then(|| find_picture_rows_resampled(&levels, width, samples_per_line))
+                .flatten();
             (levels, picture_rows)
         };
 
@@ -604,6 +608,40 @@ impl SstvDecoder {
     }
 }
 
+/// A blanking interval follows each falling sync edge before picture content.
+/// Referencing that interval removes residual column offsets left by the
+/// inverse filter and puts independently recorded color planes on the same
+/// baseline. Measure in the waveform so this is independent of output width.
+fn reference_to_blanking(samples: &mut [f32], lines: &[Range<usize>], base: usize) {
+    const RADIUS: usize = 3;
+    let blanking: Vec<f32> = lines
+        .iter()
+        .map(|line| {
+            // The middle of the measured porch, clear of the sync transient
+            // and the start of picture, lies at 4–7% of the scan period.
+            let start = line.start - base;
+            let lo = start + line.len() * 4 / 100;
+            let hi = start + line.len() * 7 / 100;
+            let porch = &samples[lo..hi];
+            porch.iter().sum::<f32>() / porch.len().max(1) as f32
+        })
+        .collect();
+
+    for (i, line) in lines.iter().enumerate() {
+        // Reject an isolated noisy porch before transferring its level to
+        // every pixel on the line. Repeat the boundary value at each end.
+        let mut nearby = [0.0; 2 * RADIUS + 1];
+        for (j, value) in nearby.iter_mut().enumerate() {
+            *value = blanking[(i + j).saturating_sub(RADIUS).min(blanking.len() - 1)];
+        }
+        nearby.sort_unstable_by(f32::total_cmp);
+        let offset = nearby[RADIUS];
+        for sample in &mut samples[line.start - base..line.end - base] {
+            *sample -= offset;
+        }
+    }
+}
+
 /// Compensate the recording's AC-coupling droop with a stabilized 2nd-order
 /// Butterworth inverse high-pass filter (low-shelf):
 ///
@@ -620,17 +658,23 @@ pub fn restore_dc(samples: &[f32], sample_rate: u32) -> Vec<f32> {
 /// [`restore_dc`], warmed up on preceding `preroll` samples (discarded from the
 /// output) so a mid-frame window starts in steady state instead of from rest.
 pub fn restore_dc_with_preroll(preroll: &[f32], samples: &[f32], sample_rate: u32) -> Vec<f32> {
-    restore_dc_with_repeated_warmup(preroll, usize::from(!preroll.is_empty()), samples, sample_rate)
+    restore_dc_with_repeated_warmup(
+        preroll,
+        usize::from(!preroll.is_empty()),
+        samples,
+        sample_rate,
+        DC_RESTORE_LEAK_HZ,
+    )
 }
 
-fn restore_dc_with_repeated_warmup(warmup: &[f32], repeats: usize, samples: &[f32], sample_rate: u32) -> Vec<f32> {
+fn restore_dc_with_repeated_warmup(warmup: &[f32], repeats: usize, samples: &[f32], sample_rate: u32, leak_hz: f64) -> Vec<f32> {
     if samples.is_empty() || (sample_rate as f64) <= 2.0 * DC_RESTORE_CUTOFF_HZ {
         return samples.to_vec();
     }
     let q = std::f64::consts::FRAC_1_SQRT_2;
     let k = 2.0 * sample_rate as f64;
     let w0 = std::f64::consts::TAU * DC_RESTORE_CUTOFF_HZ;
-    let wl = std::f64::consts::TAU * DC_RESTORE_LEAK_HZ;
+    let wl = std::f64::consts::TAU * leak_hz;
 
     let k2 = k * k;
     let w0_2 = w0 * w0;
@@ -643,7 +687,7 @@ fn restore_dc_with_repeated_warmup(warmup: &[f32], repeats: usize, samples: &[f3
     let a2 = (k2 - k * wl / q + wl_2) / a0;
 
     // Remove any buffer-wide DC bias (e.g. ADC offset) before filtering so the
-    // 25x low-shelf DC gain cannot amplify a constant offset into a startup ramp.
+    // low shelf cannot amplify a constant offset into a startup ramp.
     let (mut sum, mut count) = (0.0f64, 0usize);
     for &sample in samples {
         if sample.is_finite() {
@@ -808,7 +852,8 @@ mod tests {
         let params = DecoderParams::default();
         assert_eq!(params.line_duration_ms, 8.32);
         assert_eq!(params.gamma, 1.0);
-        assert!(!params.invert);
+        assert!(params.invert);
+        assert_eq!(params.width, VOYAGER_SCAN_WIDTH);
         assert!(params.sync_lock);
         assert!(params.dc_restore);
         assert_eq!(params.mode, DecoderMode::Grayscale);
@@ -917,11 +962,12 @@ mod tests {
         let decoder = SstvDecoder::new();
         let params = DecoderParams {
             dc_restore: false, // synthetic encoder is direct-coupled
+            invert: false,
             ..DecoderParams::default()
         };
         let sample_rate = 48_000;
 
-        let width = 512usize;
+        let width = params.effective_width();
         let n_lines = 24usize;
         let mut pixels = Vec::with_capacity(width * n_lines);
         for _ in 0..n_lines {
@@ -956,7 +1002,7 @@ mod tests {
     fn test_decode_invert_flips_polarity() {
         let decoder = SstvDecoder::new();
         let sample_rate = 48_000;
-        let width = 512usize;
+        let width = VOYAGER_SCAN_WIDTH as usize;
         let mut pixels = vec![0u8; width * 8];
         for line in pixels.chunks_exact_mut(width) {
             for (x, p) in line.iter_mut().enumerate() {
@@ -965,6 +1011,7 @@ mod tests {
         }
         let params = DecoderParams {
             dc_restore: false, // synthetic encoder is direct-coupled
+            invert: false,
             ..DecoderParams::default()
         };
         let audio = crate::test_fixtures::encode_image_to_audio(&pixels, width, sample_rate, params.line_duration_ms);
@@ -1010,6 +1057,7 @@ mod tests {
             line_duration_ms: 1.0,
             mode: DecoderMode::PseudoColor,
             dc_restore: false, // 3-sample DC-coupled synthetic test
+            invert: false,
             ..Default::default()
         };
 
@@ -1028,8 +1076,7 @@ mod tests {
             .decode(&samples, &params, sample_rate)
             .expect("PseudoColor decode should succeed");
 
-        // One color line of width 512 => 512 * 3 bytes
-        assert_eq!(result.len(), 512 * 3);
+        assert_eq!(result.len(), params.effective_width() * 3);
 
         // All pixels should match the expected RGB triplet
         for &chunk in result.as_chunks::<3>().0 {
@@ -1269,6 +1316,28 @@ mod tests {
     }
 
     #[test]
+    fn test_blanking_reference_removes_offsets_without_erasing_picture_contrast() {
+        const LINE: usize = 400;
+        let mut samples = Vec::new();
+        let offsets = [0.1, 0.1, 0.1, 0.1, 0.3, 0.3, 0.3, 0.3, 0.3];
+        for (i, offset) in offsets.into_iter().enumerate() {
+            let mut line = [offset; LINE];
+            line[40..].fill(offset + 0.25);
+            if i == 6 {
+                line[16..28].fill(10.0); // One bad porch must not shift its entire scan.
+            }
+            samples.extend(line);
+        }
+        let ranges: Vec<_> = (0..offsets.len()).map(|i| i * LINE..(i + 1) * LINE).collect();
+
+        reference_to_blanking(&mut samples, &ranges, 0);
+
+        for line in samples.as_chunks::<LINE>().0 {
+            assert!((line[225] - 0.25).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn test_restore_dc_flattens_ac_coupled_square_wave() {
         // Pass a periodic 120 Hz Voyager-like sync+black waveform through a
         // 2nd-order 100 Hz Butterworth high-pass filter, then verify
@@ -1320,8 +1389,8 @@ mod tests {
         let droop_before = span(&ac_coupled);
         let droop_after = span(&restored);
         assert!(droop_before > 0.08, "setup: expected strong AC droop, got {droop_before}");
-        // The stabilized 20 Hz leak corner leaves a small residual slope on a
-        // 120 Hz pulse while cutting peak-to-peak droop by ~5x.
+        // The stabilized inverse leaves a small residual slope on a 120 Hz
+        // pulse while cutting most of the peak-to-peak droop.
         assert!(
             droop_after < droop_before * 0.3,
             "DC restoration did not flatten droop: before={droop_before:.4} after={droop_after:.4}"
@@ -1353,7 +1422,7 @@ mod tests {
         // with DC_RESTORE_PREROLL_SECS of preceding audio.
         let sr = 48_000u32;
         let period = 400usize;
-        let n_lines = 40usize;
+        let n_lines = 65usize;
         let mut sig = Vec::with_capacity(period * n_lines);
         for _ in 0..n_lines {
             for i in 0..period {
@@ -1361,7 +1430,7 @@ mod tests {
             }
         }
         let full = restore_dc(&sig, sr);
-        let split = 25 * period;
+        let split = 50 * period;
         let preroll_len = (sr as f64 * DC_RESTORE_PREROLL_SECS) as usize;
         let windowed = restore_dc_with_preroll(&sig[split - preroll_len..split], &sig[split..], sr);
         let max_err = windowed
@@ -1443,19 +1512,16 @@ mod tests {
                 // Test passes if no panic occurs
             }
 
-            /// Property: Decoded output width is always 512 pixels
+            /// Property: Decoded output contains complete scan lines.
             #[test]
-            fn prop_decode_width_always_512(
+            fn prop_decode_output_has_complete_scan_lines(
                 samples in random_samples(1000, 50_000),
                 params in valid_decoder_params(),
                 sample_rate in valid_sample_rate()
             ) {
                 let decoder = SstvDecoder::new();
                 if let Ok(pixels) = decoder.decode(&samples, &params, sample_rate) {
-                    if !pixels.is_empty() {
-                        // All pixels should be multiples of 512
-                        prop_assert_eq!(pixels.len() % 512, 0);
-                    }
+                    prop_assert_eq!(pixels.len() % params.effective_width(), 0);
                 }
             }
 

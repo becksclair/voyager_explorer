@@ -117,11 +117,15 @@ fn test_full_workflow_wav_to_image() {
     assert!(!decoded_pixels.is_empty(), "Should decode some pixels");
 
     // Width contract: full rows only
-    assert_eq!(decoded_pixels.len() % 512, 0, "Decoded pixels must form complete rows");
+    assert_eq!(
+        decoded_pixels.len() % params.effective_width(),
+        0,
+        "Decoded pixels must form complete rows"
+    );
 
     // Test image creation
-    let image = image_from_pixels(&decoded_pixels, DecoderMode::Grayscale, 512);
-    assert_eq!(image.size[0], 512); // Width should be 512
+    let image = image_from_pixels(&decoded_pixels, DecoderMode::Grayscale, params.effective_width());
+    assert_eq!(image.size[0], params.effective_width());
     assert!(image.size[1] > 0); // Height should be positive
     assert_eq!(image.pixels.len(), image.size[0] * image.size[1]); // Correct pixel count
 
@@ -249,6 +253,7 @@ fn test_parameter_variations() {
 
     // Test polarity inversion: same geometry, flipped brightness
     let params_normal = DecoderParams {
+        invert: false,
         line_duration_ms: 10.0,
         sync_lock: false,
         mode: DecoderMode::Grayscale,

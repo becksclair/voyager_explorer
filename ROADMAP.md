@@ -148,8 +148,7 @@ functions surfaced as CLI subcommands, runnable against the real assets.
 ### Phase 9 — Decoder rewrite (Gate 1) ✅
 
 - [x] Baseband level decoding: direct signal-level → grayscale with
-      polarity (`invert`) parameter (no inversion needed for the 48 kHz
-      remaster). Anti-aliasing via bin-averaged downsampling; an
+      polarity (`invert`) parameter (the full-rip visual check below established negative-going video for this remaster). Anti-aliasing via bin-averaged downsampling; an
       explicit pre-filter proved unnecessary in practice.
 - [x] Per-line sync alignment via time-domain detection; median-interval
       validation with per-line re-anchoring (slant correction); fixed
@@ -226,8 +225,7 @@ functions surfaced as CLI subcommands, runnable against the real assets.
       CLI `segment --color`): published 78-frame catalog with color roles and
       labels (cross-validated across three reference decoders),
       all 20 triplets composited with bounds normalized jointly across
-      the three planes. Sunset, Monument Valley, and Fallen Leaves confirmed
-      the **blue, green, red** frame order for this rip.
+      the three planes. The subsequent published-plate comparison corrected the original plane-order assignment to **red, green, blue**.
 - [x] Predictive sync tracking (`track_line_syncs`): per-line lock with
       coasting fixes the frames that decoded as vertical shreds (dark
       photographs: Microscope, Sunset members) and removes composite
@@ -260,6 +258,20 @@ functions surfaced as CLI subcommands, runnable against the real assets.
       playback, waveform seeks during playback and while paused, and
       resume from the new position.
 
+### Full-rip visual acceptance
+
+- [x] Render the complete stereo catalog with the same cropped, oriented
+  monochrome/RGB pixels in the CLI and desktop Catalog mode.
+- [x] Calibrate scan geometry and negative-going luminance against the circle,
+  and triplet order against the published Solar Spectrum.
+- [x] Recover the missing Human Anatomy, Schoolroom, and Toronto Airport
+  picture edges from neighboring audio. Exercise every source plane and
+  every final picture in `just verify-catalog`.
+- [x] Compare the 116 pictures to published plates. Preserve recording order
+  for the two adjacent lung/organ diagrams (020/021), which appear in
+  reverse order in the comparison gallery. Photographic source plates
+  sometimes have color where the record carries one monochrome plane.
+
 ## Remaining work
 
 - [ ] Big-file streaming/mmap and decimated waveform cache (the 1.5 GB
@@ -269,10 +281,10 @@ functions surfaced as CLI subcommands, runnable against the real assets.
 - [x] DC restoration (`sstv::restore_dc`, `DecoderParams::dc_restore`,
       default on, GUI toggle and `--no-dc-restore` CLI flag): stabilized
       2nd-order Butterworth inverse high-pass filter (`f₀ = 100 Hz`,
-      `fₗ = 20 Hz`, `Q = 1/√2`, mean-centered in `f64`) compensates the
-      recording's AC-coupling droop, flattening black diagram backgrounds
-      and removing trailing droop smears on photographs while preserving
-      color balance and registration across all Gate 2 triplets. Sync
+      `fₗ = 10 Hz` for sync-locked grayscale or 20 Hz for fallback,
+      `Q = 1/√2`, mean-centered in `f64`) compensates the
+      recording's AC-coupling droop. Referencing the blanking level on
+      sync-locked lines reduces streaking on diagrams and photographs. Sync
       tracking and picture-row detection stay on the raw signal.
 - [ ] Decoder presets and session save/load (single-image export from
       the main UI already landed in Phase 12)

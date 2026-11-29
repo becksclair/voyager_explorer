@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ConfigError, Result};
+use crate::sstv::DecoderParams;
 
 /// Top-level application configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -42,7 +43,7 @@ pub struct DecoderConfig {
     /// Default gamma applied after normalization (0.1-10.0)
     pub default_gamma: f32,
 
-    /// Default AC-coupling DC restoration (inverse high-pass filter)
+    /// Default AC-coupling DC restoration
     pub default_dc_restore: bool,
 
     /// Decode window duration in seconds
@@ -137,12 +138,13 @@ fn default_decode_interval_ms() -> u64 {
 
 impl Default for DecoderConfig {
     fn default() -> Self {
+        let decoder = DecoderParams::default();
         Self {
-            default_line_duration_ms: 8.32,
-            default_invert: false,
-            default_gamma: 1.0,
-            default_dc_restore: true,
-            decode_window_secs: 2.0,
+            default_line_duration_ms: decoder.line_duration_ms,
+            default_invert: decoder.invert,
+            default_gamma: decoder.gamma,
+            default_dc_restore: decoder.dc_restore,
+            decode_window_secs: decoder.decode_window_secs as f32,
             fft_chunk_size: 2048,
             sync_threshold_multiplier: 10.0,
             target_sync_freq_hz: 1200.0,

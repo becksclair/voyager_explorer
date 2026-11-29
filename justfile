@@ -123,3 +123,7 @@ clean:
 install-hooks:
     git config core.hooksPath githooks
     @echo "✓ Git hooks installed"
+
+# Re-render the complete stereo asset and compare all 116 published pictures.
+verify-catalog:
+    cargo test --release --test full_rip_catalog --test full_rip_framing_tests -- --ignored
