@@ -52,7 +52,10 @@ Prefer small, incremental changes that keep the app running.
   and panel wiring. Orchestration lives in `services/`. The preview
   decodes one whole image at the playhead, from per-image ranges
   (`find_image_bounds`) scanned in the background on load/channel switch.
-  With no bounds available, it decodes a `decode_window_secs` window.
+  In Catalog mode on a stereo file, it waits for the scan before rendering
+  at the current playhead. If the file has no catalog, a pending request uses
+  the diagnostic fallback. Otherwise, with no bounds available, it decodes a
+  `decode_window_secs` window.
   A window decode made during a scan (Decode button or seek) refreshes
   once at the current playhead if the scan finds an image and no later
   decode supersedes it. A still-current decode dropped by a worker restart

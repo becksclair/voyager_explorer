@@ -103,13 +103,12 @@ impl RestartRetry {
     }
 }
 
-/// How a window preview shown during the image-bounds scan was produced, so
-/// it can be redone the same way as a full frame once the bounds arrive.
+/// Which preview path to resume at the current playhead when the scan finishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WindowPreview {
-    /// The Decode button produced the window on the UI thread.
+enum ScanPreview {
+    /// The user pressed Decode.
     Manual,
-    /// A seek or live decode: decoded by the background worker.
+    /// A seek or playback requested a background decode.
     Worker,
 }
 
@@ -168,9 +167,9 @@ pub struct VoyagerApp {
     image_bounds: Vec<Range<usize>>,
     image_bounds_rx: Option<std::sync::mpsc::Receiver<Vec<Range<usize>>>>,
     catalog_pictures: Vec<CatalogPicture>,
-    /// A window preview taken while the bounds scan was running, to be
-    /// replaced by the full frame once the bounds arrive.
-    pending_full_frame: Option<WindowPreview>,
+    /// The latest preview requested during the scan. Catalog requests wait for
+    /// bounds; diagnostic requests can show a window in the meantime.
+    pending_full_frame: Option<ScanPreview>,
     /// Start sample of the last requested picture or diagnostic frame.
     last_requested_image_start: Option<usize>,
     /// Set when a live decode request was dropped because the worker queue was
@@ -390,17 +389,23 @@ impl VoyagerApp {
 
     fn clear_preview(&mut self) {
         self.invalidate_decode_request();
+        self.pending_full_frame = None;
         self.last_decoded = None;
         self.image_texture = None;
         self.last_decode_error = None;
     }
 
     /// Queue a catalog render or decode a diagnostic frame/window immediately.
+    /// During a Catalog scan the request waits for the bounds instead.
     /// An automatic full-frame `refresh` preserves an unread error.
     fn handle_decode(&mut self, ctx: &egui::Context, refresh: bool) {
         if !refresh {
             self.error_message = None;
             self.last_decode_error = None;
+        }
+        if self.awaiting_catalog_scan() {
+            self.pending_full_frame = Some(ScanPreview::Manual);
+            return;
         }
         if self.catalog_picture_at(self.current_position_samples).is_some() {
             self.decode_at_position(self.current_position_samples);
@@ -435,7 +440,7 @@ impl VoyagerApp {
         match pipeline.process_with_preroll(preroll, samples, &self.preview_params(), reader.sample_rate) {
             Ok(mut result) => {
                 result.segmented_image = image_start.is_some();
-                self.pending_full_frame = (range.is_none() && self.image_bounds_rx.is_some()).then_some(WindowPreview::Manual);
+                self.pending_full_frame = (range.is_none() && self.image_bounds_rx.is_some()).then_some(ScanPreview::Manual);
                 // An older live decode must not overwrite this manual preview,
                 // and neither should a re-request of one a restart dropped.
                 self.invalidate_decode_request();
@@ -554,6 +559,50 @@ impl VoyagerApp {
 
     fn image_range_at(&self, pos: usize) -> Option<Range<usize>> {
         self.frame_index_at(pos).map(|index| self.image_bounds[index].clone())
+    }
+
+    fn awaiting_catalog_scan(&self) -> bool {
+        self.preview_mode == PreviewMode::Catalog
+            && self.image_bounds_rx.is_some()
+            && self.wav_reader.as_ref().is_some_and(|reader| reader.channels == 2)
+    }
+
+    fn poll_image_bounds(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.image_bounds_rx else {
+            return;
+        };
+        let waiting_for_catalog = self.awaiting_catalog_scan();
+        match rx.try_recv() {
+            Ok(ranges) => {
+                self.image_bounds = ranges;
+                if self.image_bounds.len() == FRAMES_PER_CHANNEL
+                    && self.wav_reader.as_ref().is_some_and(WavReader::has_distinct_stereo_channels)
+                {
+                    self.catalog_pictures = catalog_pictures(self.selected_channel);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(200));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                tracing::warn!("Image-bounds scan thread exited without a result");
+            }
+        }
+        self.image_bounds_rx = None;
+        let request = self.pending_full_frame.take();
+        if self.catalog_active() {
+            self.decode_at_position(self.current_position_samples);
+        } else if waiting_for_catalog || !self.image_bounds.is_empty() {
+            // A deferred Catalog request still needs the grayscale fallback on
+            // an unrecognized file, even if the scan yielded no complete frame.
+            match request {
+                Some(ScanPreview::Manual) => self.handle_decode(ctx, true),
+                Some(ScanPreview::Worker) => self.decode_at_position(self.current_position_samples),
+                None => {}
+            }
+        }
+        ctx.request_repaint();
     }
 
     fn catalog_active(&self) -> bool {
@@ -805,10 +854,15 @@ impl VoyagerApp {
         }
     }
 
-    /// Enqueue a non-blocking preview for the current playhead.
+    /// Enqueue a non-blocking preview for the current playhead, or defer it
+    /// to the end of a Catalog scan.
     fn decode_at_position(&mut self, position: usize) {
         self.pending_image_retry = false;
         self.restart_retry.on_new_request();
+        if self.awaiting_catalog_scan() {
+            self.pending_full_frame = Some(ScanPreview::Worker);
+            return;
+        }
         let Some(reader) = &self.wav_reader else {
             return;
         };
@@ -880,7 +934,7 @@ impl VoyagerApp {
             self.decode_generation,
         );
         if accepted {
-            self.pending_full_frame = windowed_during_scan.then_some(WindowPreview::Worker);
+            self.pending_full_frame = windowed_during_scan.then_some(ScanPreview::Worker);
         }
         // A full queue arms a retry after polling frees a slot. Remember the
         // key now so playback does not issue the same request every frame.
@@ -1118,42 +1172,7 @@ impl eframe::App for VoyagerApp {
             }
         }
 
-        // Collect the background image-bounds scan result, if one is in flight
-        let mut refresh_preview = None;
-        if let Some(rx) = &self.image_bounds_rx {
-            match rx.try_recv() {
-                Ok(ranges) => {
-                    self.image_bounds = ranges;
-                    self.image_bounds_rx = None;
-                    if self.image_bounds.len() == FRAMES_PER_CHANNEL
-                        && self.wav_reader.as_ref().is_some_and(WavReader::has_distinct_stereo_channels)
-                    {
-                        self.catalog_pictures = catalog_pictures(self.selected_channel);
-                    }
-                    refresh_preview = self.pending_full_frame.take();
-                    if refresh_preview.is_none() && self.catalog_active() {
-                        refresh_preview = Some(WindowPreview::Worker);
-                    }
-                    ctx.request_repaint();
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(200));
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    tracing::warn!("Image-bounds scan thread exited without a result");
-                    self.image_bounds_rx = None;
-                    self.pending_full_frame = None;
-                }
-            }
-        }
-        if let Some(preview) = refresh_preview {
-            if self.image_range_at(self.current_position_samples).is_some() {
-                match preview {
-                    WindowPreview::Manual => self.handle_decode(ctx, true),
-                    WindowPreview::Worker => self.decode_at_position(self.current_position_samples),
-                }
-            }
-        }
+        self.poll_image_bounds(ctx);
 
         // Poll for decode results from background worker (non-blocking)
         for decode_result in self.decode_worker.poll() {
@@ -1714,6 +1733,10 @@ impl eframe::App for VoyagerApp {
                     ui.centered_and_justified(|ui| {
                         if let Some(texture) = &self.image_texture {
                             ui.add(egui::Image::new(texture).fit_to_exact_size(avail).maintain_aspect_ratio(true));
+                        } else if self.awaiting_catalog_scan() {
+                            ui.label(
+                                egui::RichText::new("Finding picture boundaries… You can still seek.").color(theme::TEXT_MUTED),
+                            );
                         } else if self.catalog_active() {
                             let pending = self.pending_image_retry
                                 || self.restart_retry.is_pending()
@@ -1742,6 +1765,61 @@ mod tests {
         catalog_pictures, PreviewMode, RestartRetry, VoyagerApp, WaveformChannel, FRAMES_PER_CHANNEL, RESTART_RETRY_INTERVAL,
     };
     use std::time::{Duration, Instant};
+
+    fn scanning_stereo() -> (VoyagerApp, std::sync::mpsc::Sender<Vec<std::ops::Range<usize>>>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = VoyagerApp {
+            wav_reader: Some(crate::audio::WavReader {
+                left_channel: vec![0.0; 32_000].into(),
+                right_channel: vec![0.1; 32_000].into(),
+                sample_rate: 8_000,
+                channels: 2,
+            }),
+            image_bounds_rx: Some(rx),
+            sync_positions: vec![1_000, 2_000],
+            ..VoyagerApp::default()
+        };
+        (app, tx)
+    }
+
+    #[test]
+    fn catalog_scan_defers_skip_and_decode_until_latest_picture_is_known() {
+        let ctx = egui::Context::default();
+        let (mut app, tx) = scanning_stereo();
+        app.seek_to_next_sync();
+        app.handle_decode(&ctx, false);
+        app.seek_to_next_sync();
+        app.poll_image_bounds(&ctx);
+        assert_eq!(app.current_position_samples, 2_000);
+        assert!(app.last_decoded.is_none());
+        assert_eq!(app.decode_worker.pending(), 0);
+
+        // The two seeks land on different catalog pictures.
+        tx.send((0..FRAMES_PER_CHANNEL).map(|i| i * 400..(i + 1) * 400).collect())
+            .unwrap();
+        app.poll_image_bounds(&ctx);
+        assert!(app.catalog_active());
+        assert_eq!(app.last_requested_image_start, Some(2_000));
+        assert_eq!(app.decode_worker.pending(), 1);
+        app.poll_image_bounds(&ctx);
+        assert_eq!(app.decode_worker.pending(), 1);
+    }
+
+    #[test]
+    fn deferred_seek_gets_a_window_if_the_catalog_scan_finds_nothing_or_disconnects() {
+        for disconnected in [false, true] {
+            let (mut app, tx) = scanning_stereo();
+            app.seek_to_next_sync();
+            if !disconnected {
+                tx.send(vec![]).unwrap();
+            }
+            drop(tx);
+            app.poll_image_bounds(&egui::Context::default());
+            assert!(!app.catalog_active());
+            assert!(!app.awaiting_catalog_scan());
+            assert_eq!(app.decode_worker.pending(), 1);
+        }
+    }
 
     #[test]
     fn diagnostic_playback_accepts_completed_frames_during_parameter_changes() {

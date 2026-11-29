@@ -50,6 +50,8 @@ cargo test --no-default-features     # without audio deps (CI/sandboxes)
 
 Open the complete image-side WAV in the desktop app. Once the selected channel
 has been scanned, **Catalog** displays each published picture with its title.
+During the initial scan, you can seek or use **Skip to Next Sync**. The preview
+opens automatically at the current playhead once the picture boundaries are ready.
 Use Previous, Next, the picture selector, or the waveform. The left channel
 contains pictures 001–054 and the right contains 055–116. Seeking to any
 member of a color triplet displays the registered RGB composite. **Export
