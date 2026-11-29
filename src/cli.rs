@@ -24,6 +24,9 @@ pub enum DiagnosticsCommand {
         /// New destination directory for the complete catalog
         #[arg(short, long)]
         output: PathBuf,
+        /// Use centered scan timing for 48 kHz catalog pictures, including RGB triplets
+        #[arg(long)]
+        centered_timing: bool,
     },
 
     /// Decode a time window of a WAV file to a PNG image
@@ -60,6 +63,9 @@ pub enum DiagnosticsCommand {
         /// Disable AC-coupling DC restoration (inverse high-pass filter)
         #[arg(long, default_value_t = false)]
         no_dc_restore: bool,
+        /// Use centered scan timing for 48 kHz sync-locked grayscale with DC restore and 432 pixels per scan line
+        #[arg(long)]
+        centered_timing: bool,
         /// Decoder mode
         #[arg(long, value_enum, default_value_t = CliMode::Grayscale)]
         mode: CliMode,
@@ -191,6 +197,9 @@ pub enum DiagnosticsCommand {
         /// Disable AC-coupling DC restoration (decode)
         #[arg(long, default_value_t = false)]
         no_dc_restore: bool,
+        /// Use centered scan timing for 48 kHz PNG decodes with DC restore and 432 pixels per scan line
+        #[arg(long)]
+        centered_timing: bool,
         /// Rotate output 90° clockwise (decode)
         #[arg(long, default_value_t = false)]
         rotate: bool,
@@ -262,7 +271,11 @@ fn load_window(input: &PathBuf, start: f64, duration: Option<f64>, channel: Chan
 
 pub fn run(command: DiagnosticsCommand) -> Result<()> {
     match command {
-        DiagnosticsCommand::Catalog { input, output } => export_catalog(&input, &output)?,
+        DiagnosticsCommand::Catalog {
+            input,
+            output,
+            centered_timing,
+        } => export_catalog(&input, &output, centered_timing)?,
         DiagnosticsCommand::Decode {
             input,
             start,
@@ -275,6 +288,7 @@ pub fn run(command: DiagnosticsCommand) -> Result<()> {
             gamma,
             no_sync_lock,
             no_dc_restore,
+            centered_timing,
             mode,
             rotate,
             flip,
@@ -299,10 +313,12 @@ pub fn run(command: DiagnosticsCommand) -> Result<()> {
                 gamma,
                 sync_lock: !no_sync_lock,
                 dc_restore,
+                centered_timing,
                 mode: mode.into(),
                 width,
                 ..DecoderParams::default()
             };
+            params.warn_if_centered_timing_unsupported(sample_rate);
             let result = DecodingPipeline::new()
                 .process_with_preroll(preroll, window, &params, sample_rate)
                 .context("decode failed")?;
@@ -486,6 +502,7 @@ pub fn run(command: DiagnosticsCommand) -> Result<()> {
             invert,
             gamma,
             no_dc_restore,
+            centered_timing,
             rotate,
             flip,
         } => {
@@ -527,10 +544,12 @@ pub fn run(command: DiagnosticsCommand) -> Result<()> {
                     gamma,
                     sync_lock: true,
                     dc_restore: !no_dc_restore,
+                    centered_timing,
                     mode: DecoderMode::Grayscale,
                     width,
                     ..DecoderParams::default()
                 };
+                decode_params.warn_if_centered_timing_unsupported(sample_rate);
 
                 let catalog = if color {
                     if bounds.len() == crate::catalog::FRAMES_PER_CHANNEL {
@@ -672,7 +691,7 @@ pub fn run(command: DiagnosticsCommand) -> Result<()> {
 }
 
 /// Publish the complete two-channel catalog after all pictures render.
-fn export_catalog(input: &std::path::Path, output: &std::path::Path) -> Result<()> {
+fn export_catalog(input: &std::path::Path, output: &std::path::Path, centered_timing: bool) -> Result<()> {
     use crate::catalog_render::{catalog_pictures, render_picture};
     use std::fs;
 
@@ -692,7 +711,11 @@ fn export_catalog(input: &std::path::Path, output: &std::path::Path) -> Result<(
         .unwrap_or(std::path::Path::new("."));
     fs::create_dir_all(parent)?;
     let staging = tempfile::Builder::new().prefix(".voyager-catalog-").tempdir_in(parent)?;
-    let params = DecoderParams::default();
+    let params = DecoderParams {
+        centered_timing,
+        ..DecoderParams::default()
+    };
+    params.warn_if_centered_timing_unsupported(reader.sample_rate);
     for channel in [WaveformChannel::Left, WaveformChannel::Right] {
         let samples = reader.get_samples(channel);
         let bounds: Vec<_> = find_image_bounds(samples, reader.sample_rate, &Default::default())

@@ -29,7 +29,7 @@ fn block_means(image: &DynamicImage) -> Vec<u8> {
     means
 }
 
-fn check_circle(image: &DynamicImage) {
+fn check_circle(image: &DynamicImage, centered_timing: bool) {
     let gray = image.to_luma8();
     let (w, h) = gray.dimensions();
     let cx = w / 2;
@@ -42,6 +42,10 @@ fn check_circle(image: &DynamicImage) {
     let right = (cx + w / 8..w * 7 / 8).min_by_key(|&x| x_at(x)).unwrap();
     let top = (3..h / 4).min_by_key(|&y| y_at(y)).unwrap();
     let bottom = (h * 3 / 4..h - 3).min_by_key(|&y| y_at(y)).unwrap();
+    // Centered timing moves both extrema of the calibration ring down two
+    // rows. The common plate fixture alone would also accept a no-op flag.
+    let expected = if centered_timing { (24, 328) } else { (22, 326) };
+    assert_eq!((top, bottom), expected, "calibration ring position");
     let (dx, dy) = (right - left, bottom - top);
     assert!(
         (298..=310).contains(&dx) && dx.abs_diff(dy) <= 4,
@@ -216,13 +220,26 @@ fn check_earth_color(image: &DynamicImage) {
 #[test]
 #[ignore = "requires assets/golden_record_stereo_48k.wav"]
 fn published_catalog_from_full_rip() {
+    check_catalog_from_full_rip(false);
+}
+
+#[test]
+#[ignore = "requires assets/golden_record_stereo_48k.wav"]
+fn centered_catalog_from_full_rip() {
+    check_catalog_from_full_rip(true);
+}
+
+fn check_catalog_from_full_rip(centered_timing: bool) {
     let temp = tempfile::tempdir().unwrap();
     let out = temp.path().join("catalog");
-    let result = Command::new(env!("CARGO_BIN_EXE_voyager_explorer"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_voyager_explorer"));
+    command
         .args(["catalog", "--input", "assets/golden_record_stereo_48k.wav", "--output"])
-        .arg(&out)
-        .output()
-        .expect("run catalog export");
+        .arg(&out);
+    if centered_timing {
+        command.arg("--centered-timing");
+    }
+    let result = command.output().expect("run catalog export");
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 116);
     let mut count = 0;
@@ -261,7 +278,14 @@ fn published_catalog_from_full_rip() {
         );
         count += 1;
         match count {
-            1 => check_circle(&image),
+            1 => check_circle(&image, centered_timing),
+            5 | 6 => {
+                // Both diagrams start on bright paper. Sampling the transition
+                // from the porch darkened the first row to 32 and 125 levels.
+                let first = (0..image.width()).map(|x| u32::from(image.get_pixel(x, 0)[0])).sum::<u32>() / image.width();
+                let reviewed = if count == 5 { 153 } else { 223 };
+                assert!(first.abs_diff(reviewed) <= 5, "{filename} leading paper margin: {first}");
+            }
             8 => check_spectrum(&image),
             12 => check_earth_color(&image),
             55 => check_fish_shadow(&image),

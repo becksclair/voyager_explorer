@@ -267,6 +267,8 @@ functions surfaced as CLI subcommands, runnable against the real assets.
   streaking. Correct Solar Spectrum color bleed from its dark surround.
   Calibrate Home's blue plane from its scale bars and check the
   result against independent cloud, water and lettering landmarks.
+- [x] Offer centered scan timing from the calibration circle and verify both
+  timing settings against all 116 reviewed catalog pictures.
 - [x] Recover the missing Human Anatomy, Schoolroom, and Toronto Airport
   picture edges from neighboring audio. Exercise every source plane and
   every final picture in `just verify-catalog`.

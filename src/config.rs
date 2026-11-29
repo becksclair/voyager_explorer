@@ -46,6 +46,9 @@ pub struct DecoderConfig {
     /// Default AC-coupling DC restoration
     pub default_dc_restore: bool,
 
+    /// Use circle-calibrated, centered timing on supported scans.
+    pub default_centered_timing: bool,
+
     /// Decode window duration in seconds
     pub decode_window_secs: f32,
 
@@ -144,6 +147,7 @@ impl Default for DecoderConfig {
             default_invert: decoder.invert,
             default_gamma: decoder.gamma,
             default_dc_restore: decoder.dc_restore,
+            default_centered_timing: decoder.centered_timing,
             decode_window_secs: decoder.decode_window_secs as f32,
             fft_chunk_size: 2048,
             sync_threshold_multiplier: 10.0,
@@ -446,6 +450,7 @@ image_width = 256
         assert_eq!(config.ui.image_width, 256);
 
         // Unspecified values should use defaults from struct field definitions
+        assert!(!config.decoder.default_centered_timing);
         assert_eq!(config.decoder.default_gamma, 1.0); // Default from DecoderConfig::default()
         assert_eq!(config.ui.max_image_height, 16384); // Default from UiConfig::default()
         assert_eq!(config.ui.waveform_height, 200.0); // Default from UiConfig::default()

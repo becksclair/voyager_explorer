@@ -137,6 +137,12 @@ the alternating sync pulse and its decay in the blanking interval. It uses
 that signal to choose the low-frequency correction, subtracts a consistent
 odd/even trace pattern and corrects variation in the slope between the two
 blanking intervals. Picture-row detection still uses the raw recording.
+The opt-in `--centered-timing` flag (GUI: Centered scan timing) applies the
+circle-derived, mean-centered sampling curve to DC-restored, sync-locked
+48 kHz grayscale planes at the calibrated scan width of 432. Catalog RGB
+uses the same curve for each plane. The curve tapers inside the display
+crop, preserving the edge sampling bins and the mean scan position. Both
+modes have full-rip regressions.
 The Solar Spectrum renderer interpolates color offsets from its measured
 black field and preserves the RGB mean and original contrast bounds.
 On Home, the renderer samples the black margin beside the globe to remove

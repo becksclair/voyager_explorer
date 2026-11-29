@@ -61,6 +61,10 @@ enum Commands {
         /// Disable AC-coupling DC restoration (inverse high-pass filter)
         #[arg(long, default_value_t = false)]
         no_dc_restore: bool,
+
+        /// Use centered scan timing for 48 kHz grayscale with DC restore
+        #[arg(long)]
+        centered_timing: bool,
     },
 
     /// Diagnostics: decode windows, spectrograms, sync detection, stats
@@ -102,12 +106,14 @@ fn main() -> eframe::Result {
             output,
             mode,
             no_dc_restore,
+            centered_timing,
         }) => {
             let args = batch::BatchArgs {
                 input_pattern: input,
                 output_dir: output,
                 mode: mode.into(),
                 dc_restore: !no_dc_restore,
+                centered_timing,
             };
 
             if let Err(e) = batch::run_batch_processing(args) {

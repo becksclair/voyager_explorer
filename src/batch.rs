@@ -13,6 +13,7 @@ pub struct BatchArgs {
     pub output_dir: PathBuf,
     pub mode: DecoderMode,
     pub dc_restore: bool,
+    pub centered_timing: bool,
 }
 
 pub fn run_batch_processing(args: BatchArgs) -> Result<()> {
@@ -21,6 +22,7 @@ pub fn run_batch_processing(args: BatchArgs) -> Result<()> {
     tracing::info!("Output directory: {:?}", args.output_dir);
     tracing::info!("Mode: {:?}", args.mode);
     tracing::info!("DC restore: {}", args.dc_restore);
+    tracing::info!("Centered timing requested: {}", args.centered_timing);
 
     // Create output directory if it doesn't exist
     fs::create_dir_all(&args.output_dir).context("Failed to create output directory")?;
@@ -42,6 +44,7 @@ pub fn run_batch_processing(args: BatchArgs) -> Result<()> {
     let params = DecoderParams {
         mode: args.mode,
         dc_restore: args.dc_restore,
+        centered_timing: args.centered_timing,
         ..DecoderParams::default()
     };
 
@@ -61,6 +64,7 @@ pub fn run_batch_processing(args: BatchArgs) -> Result<()> {
 fn process_file(input_path: &Path, output_dir: &Path, pipeline: &DecodingPipeline, params: &DecoderParams) -> Result<()> {
     // No context here: the load error already names the operation and path.
     let reader = WavReader::from_file(input_path)?;
+    params.warn_if_centered_timing_unsupported(reader.sample_rate);
 
     // Use left channel by default for batch processing
     let samples = reader.get_samples(crate::audio::WaveformChannel::Left);
@@ -163,6 +167,7 @@ mod tests {
             output_dir: out_on.clone(),
             mode: DecoderMode::Grayscale,
             dc_restore: true,
+            centered_timing: false,
         })
         .unwrap();
         run_batch_processing(BatchArgs {
@@ -170,6 +175,7 @@ mod tests {
             output_dir: out_off.clone(),
             mode: DecoderMode::Grayscale,
             dc_restore: false,
+            centered_timing: false,
         })
         .unwrap();
 

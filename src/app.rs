@@ -240,6 +240,7 @@ impl Default for VoyagerApp {
             invert: config.decoder.default_invert,
             gamma: config.decoder.default_gamma,
             dc_restore: config.decoder.default_dc_restore,
+            centered_timing: config.decoder.default_centered_timing,
             decode_window_secs: config.decoder.decode_window_secs as f64,
             mode: DecoderMode::Grayscale,
             ..Default::default()
@@ -1569,17 +1570,26 @@ impl eframe::App for VoyagerApp {
                     }
                     ui.checkbox(&mut self.params.dc_restore, "DC restore")
                         .on_hover_text("Compensate the recording's AC-coupling droop with an inverse high-pass filter");
+                    // Catalog pictures always use sync lock on their source planes.
+                    let timing_params = DecoderParams {
+                        sync_lock: catalog_active || self.params.sync_lock,
+                        ..self.preview_params()
+                    };
+                    let timing_available = self.wav_reader.as_ref().is_some_and(|wav| {
+                        timing_params.supports_centered_timing(wav.sample_rate)
+                    });
+                    // A batch can contain eligible files even when the current preview cannot use the correction.
+                    ui.add_enabled(timing_available || self.batch_panel.visible, egui::Checkbox::new(&mut self.params.centered_timing, "Centered scan timing"))
+                        .on_hover_text("Apply the calibration circle correction to eligible preview and batch images.")
+                        .on_disabled_hover_text("Requires the 48 kHz rip, 432 pixels per scan line, sync lock and DC restore in Catalog or Grayscale mode.");
                     if channel_changed || self.preview_mode != previous_mode {
                         self.clear_preview();
                         if self.wav_reader.is_some() {
                             self.decode_at_position(self.current_position_samples);
                         }
                     } else if self.params != params_before {
-                        if catalog_active {
-                            // The picture on screen stays until its re-render
-                            // lands: a slider drag changes the parameters on
-                            // every frame, and clearing it each time would
-                            // blank the preview for the whole drag.
+                        if catalog_active || self.params.centered_timing != params_before.centered_timing {
+                            // Keep the current picture visible while the new settings render.
                             self.last_decode_error = None;
                             self.decode_at_position(self.current_position_samples);
                         } else {

@@ -1,5 +1,6 @@
 use std::f32::consts::PI;
 use std::ops::Range;
+use std::sync::LazyLock;
 
 use realfft::{RealFftPlanner, RealToComplex};
 
@@ -73,6 +74,8 @@ pub struct DecoderParams {
     /// Compensate the recording chain's AC-coupling droop and use the
     /// blanking level as a reference on sync-locked grayscale decodes.
     pub dc_restore: bool,
+    /// Apply the centered calibration-circle timing correction to restored levels.
+    pub centered_timing: bool,
     /// Live-decode window length in seconds (used by the decode worker to
     /// slice around the playback position, not by `decode` itself).
     pub decode_window_secs: f64,
@@ -89,6 +92,28 @@ impl DecoderParams {
     pub fn effective_width(&self) -> usize {
         (self.width as usize).max(1)
     }
+
+    /// Whether the decoder settings and sample rate permit centered timing.
+    /// The correction also requires a detected sync lock in the input.
+    pub fn supports_centered_timing(&self, sample_rate: u32) -> bool {
+        sample_rate == 48_000
+            && self.effective_width() == VOYAGER_SCAN_WIDTH as usize
+            && self.mode == DecoderMode::Grayscale
+            && self.sync_lock
+            && self.dc_restore
+    }
+
+    /// Say so when centered timing was requested but these settings or the
+    /// sample rate rule it out, since the decoder then leaves it off.
+    pub fn warn_if_centered_timing_unsupported(&self, sample_rate: u32) {
+        if self.centered_timing && !self.supports_centered_timing(sample_rate) {
+            tracing::warn!(
+                sample_rate,
+                width = self.width,
+                "Centered timing ignored: it needs 48 kHz audio, width 432, sync lock, DC restore and grayscale mode"
+            );
+        }
+    }
 }
 
 impl Default for DecoderParams {
@@ -99,6 +124,7 @@ impl Default for DecoderParams {
             gamma: 1.0,
             sync_lock: true,
             dc_restore: true,
+            centered_timing: false,
             decode_window_secs: 2.0,
             mode: DecoderMode::Grayscale,
             width: VOYAGER_SCAN_WIDTH,
@@ -461,10 +487,10 @@ impl SstvDecoder {
         // perturb spike/dip thresholds.
         let (line_ranges, sync_locked) = self.segment_lines(samples, params, sample_rate, samples_per_line, max_lines);
 
-        let resample_ranges = |src: &[f32], base: usize| {
+        let resample_ranges = |src: &[f32], base: usize, positions: Option<&[f32]>| {
             let mut out = Vec::with_capacity(width * line_ranges.len());
             for range in &line_ranges {
-                resample_line(&src[range.start - base..range.end - base], width, &mut out);
+                resample_line(&src[range.start - base..range.end - base], width, positions, &mut out);
             }
             out
         };
@@ -478,7 +504,7 @@ impl SstvDecoder {
         let want_picture_rows = detect_picture_rows && sync_locked && params.mode == DecoderMode::Grayscale;
         let (levels, picture_rows) = if params.dc_restore {
             let picture_rows = if want_picture_rows {
-                let raw_levels = resample_ranges(samples, 0);
+                let raw_levels = resample_ranges(samples, 0, None);
                 find_picture_rows_resampled(&raw_levels, width, samples_per_line)
             } else {
                 None
@@ -519,13 +545,15 @@ impl SstvDecoder {
             if use_blanking {
                 reference_to_blanking(&mut restored, &line_ranges, base);
             }
-            let mut levels = resample_ranges(&restored, base);
+            let positions = (params.centered_timing && sync_locked && params.supports_centered_timing(sample_rate))
+                .then(|| CENTERED_TIMING_POSITIONS.as_slice());
+            let mut levels = resample_ranges(&restored, base, positions);
             if remaster_scan {
                 suppress_scan_residue(samples, &line_ranges, &mut levels, width);
             }
             (levels, picture_rows)
         } else {
-            let levels = resample_ranges(samples, 0);
+            let levels = resample_ranges(samples, 0, None);
             let picture_rows = want_picture_rows
                 .then(|| find_picture_rows_resampled(&levels, width, samples_per_line))
                 .flatten();
@@ -935,31 +963,75 @@ fn restore_dc_with_repeated_warmup(
     samples.iter().copied().map(filter).collect()
 }
 
-/// Resample one line of samples to `width` luminance levels, appending to
-/// `out`. Bin-averaging when downsampling (anti-aliased), linear
-/// interpolation when upsampling.
-fn resample_line(slice: &[f32], width: usize, out: &mut Vec<f32>) {
+/// Source positions in decoder pixels, increasing in forward scan order.
+static CENTERED_TIMING_POSITIONS: LazyLock<[f32; VOYAGER_SCAN_WIDTH as usize]> = LazyLock::new(|| {
+    let picture = crate::pipeline::display_crop_cols(VOYAGER_SCAN_WIDTH as usize);
+    let last = picture.end - 1;
+    let shape = |x: usize| {
+        let t = 2.0 * (x - picture.start) as f64 / (last - picture.start) as f64 - 1.0;
+        let parabola = 4.0 * (1.0 - t * t);
+        // Keep both boundaries of the edge sample bins fixed. Fade over the
+        // next 24 columns, inside the picture, to avoid sampling the porch.
+        let edge_distance = (x - picture.start).min(last - x);
+        let u = (edge_distance.saturating_sub(1) as f64 / 24.0).min(1.0);
+        let weight = u * u * (3.0 - 2.0 * u);
+        (parabola, weight)
+    };
+    // Subtract the weighted mean to preserve the picture's average position
+    // even after tapering the calibrated parabola at its boundaries.
+    let mut weighted_sum = 0.0;
+    let mut total_weight = 0.0;
+    for x in picture.clone() {
+        let (parabola, weight) = shape(x);
+        weighted_sum += weight * parabola;
+        total_weight += weight;
+    }
+    let mean = weighted_sum / total_weight;
+    std::array::from_fn(|x| {
+        if !picture.contains(&x) {
+            return x as f32;
+        }
+        let (parabola, weight) = shape(x);
+        (x as f64 + weight * (parabola - mean)) as f32
+    })
+});
+
+/// Resample one line to `width` levels, appending to `out`. Use the supplied
+/// source coordinates in decoder pixels, or an evenly spaced grid. Average
+/// each bin when downsampling and interpolate linearly when upsampling.
+fn resample_line(slice: &[f32], width: usize, positions: Option<&[f32]>, out: &mut Vec<f32>) {
     let n = slice.len();
     if n == 0 {
         out.extend(std::iter::repeat_n(0.0, width));
         return;
     }
     if n >= width {
-        // Downsample: average each pixel's sample bin.
         for x in 0..width {
             let a = x * n / width;
-            let b = (((x + 1) * n / width).max(a + 1)).min(n);
-            let sum: f32 = slice[a..b].iter().sum();
-            out.push(sum / (b - a) as f32);
+            let bin_len = (x + 1) * n / width - a;
+            // Translate the stock averaging box, retaining its two partial
+            // end samples. Rounding the phase to a bin boundary biases a
+            // nominally centered curve by about half a source sample.
+            let (start, fraction) = match positions {
+                Some(grid) => {
+                    let shift = (f64::from(grid[x]) - x as f64) * n as f64 / width as f64;
+                    let position = (a as f64 + shift).clamp(0.0, (n - bin_len) as f64);
+                    (position as usize, position.fract() as f32)
+                }
+                None => (a, 0.0),
+            };
+            let end = start + bin_len;
+            let mut sum: f32 = slice[start..end].iter().sum();
+            if fraction > 0.0 {
+                sum += fraction * (slice[end] - slice[start]);
+            }
+            out.push(sum / bin_len as f32);
         }
     } else {
         // Upsample: linear interpolation.
         for x in 0..width {
-            let exact_idx = if width > 1 {
-                (x as f32 / (width as f32 - 1.0)) * (n as f32 - 1.0)
-            } else {
-                0.0
-            };
+            let position = positions.map_or(x as f32, |grid| grid[x]);
+            let exact_idx = (position / (width as f32 - 1.0)) * (n as f32 - 1.0);
             let idx_floor = exact_idx.floor() as usize;
             let idx_ceil = (idx_floor + 1).min(n - 1);
             let fract = exact_idx - idx_floor as f32;
@@ -1354,7 +1426,7 @@ mod tests {
     #[test]
     fn test_resample_line_empty_slice_pushes_zeros() {
         let mut out = Vec::new();
-        resample_line(&[], 8, &mut out);
+        resample_line(&[], 8, None, &mut out);
         assert_eq!(out, vec![0.0; 8]);
     }
 
@@ -1363,7 +1435,7 @@ mod tests {
         // n >= width: every output bin averages a constant slice to that constant.
         let slice = vec![0.5f32; 100];
         let mut out = Vec::new();
-        resample_line(&slice, 10, &mut out);
+        resample_line(&slice, 10, None, &mut out);
         assert_eq!(out.len(), 10);
         for v in out {
             assert!((v - 0.5).abs() < 1e-6, "expected 0.5, got {v}");
@@ -1375,7 +1447,7 @@ mod tests {
         // 0..10 downsampled to width 5 averages adjacent pairs: (0+1)/2, (2+3)/2, ...
         let slice: Vec<f32> = (0..10).map(|i| i as f32).collect();
         let mut out = Vec::new();
-        resample_line(&slice, 5, &mut out);
+        resample_line(&slice, 5, None, &mut out);
         assert_eq!(out, vec![0.5, 2.5, 4.5, 6.5, 8.5]);
     }
 
@@ -1383,7 +1455,7 @@ mod tests {
     fn test_resample_line_upsample_linear_interpolation() {
         // [0.0, 1.0] upsampled to width 5 is the evenly-spaced linear ramp.
         let mut out = Vec::new();
-        resample_line(&[0.0, 1.0], 5, &mut out);
+        resample_line(&[0.0, 1.0], 5, None, &mut out);
         assert_eq!(out.len(), 5);
         let expected = [0.0, 0.25, 0.5, 0.75, 1.0];
         for (got, want) in out.iter().zip(expected) {
@@ -1396,9 +1468,113 @@ mod tests {
         // width == 1 takes the downsample branch with b clamped to n.
         let slice = vec![0.25f32; 7];
         let mut out = Vec::new();
-        resample_line(&slice, 1, &mut out);
+        resample_line(&slice, 1, None, &mut out);
         assert_eq!(out.len(), 1);
         assert!((out[0] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn centered_timing_grid_preserves_average_picture_position_and_blanking() {
+        let grid = &*CENTERED_TIMING_POSITIONS;
+        assert!(grid.windows(2).all(|pair| pair[0] < pair[1]));
+        let mean = (38..=383).map(|x| f64::from(grid[x]) - x as f64).sum::<f64>() / 346.0;
+        assert!(mean.abs() < 1e-6, "mean picture displacement: {mean}");
+        for x in (0..=39).chain(382..grid.len()) {
+            assert_eq!(grid[x], x as f32, "edge or blanking column {x}");
+        }
+        assert!(grid[210] - 210.0 > 1.0);
+        assert!(grid[62] - 62.0 < -1.0);
+    }
+
+    #[test]
+    fn centered_timing_resamples_short_and_long_lines() {
+        let grid = CENTERED_TIMING_POSITIONS.as_slice();
+        let width = grid.len();
+        let mut out = vec![-1.0];
+        resample_line(&[], width, Some(grid), &mut out);
+        assert_eq!(out.len(), width + 1);
+        assert_eq!(out[0], -1.0);
+        assert!(out[1..].iter().all(|&v| v == 0.0));
+
+        let short: Vec<_> = (0..400).map(|x| x as f32).collect();
+        out.clear();
+        resample_line(&short, width, Some(grid), &mut out);
+        assert_eq!(out.len(), width);
+        assert_eq!((out[0], out[width - 1]), (0.0, 399.0));
+        let mut regular = Vec::new();
+        resample_line(&short, width, None, &mut regular);
+        assert_eq!((out[38], out[383]), (regular[38], regular[383]));
+        assert!((out[210] - regular[210]) > 1.0);
+
+        // A linear ramp exposes each box's effective source coordinate,
+        // including when the input length does not divide the decoder width.
+        for n in [width, width + 1, 500, 812, 864, 865] {
+            let long: Vec<_> = (0..n).map(|x| x as f32).collect();
+            out.clear();
+            regular.clear();
+            resample_line(&long, width, Some(grid), &mut out);
+            resample_line(&long, width, None, &mut regular);
+            assert_eq!(out.len(), width);
+            assert_eq!((out[38], out[383]), (regular[38], regular[383]));
+            for x in 0..width {
+                let shift = (grid[x] - x as f32) * n as f32 / width as f32;
+                assert!(((out[x] - regular[x]) - shift).abs() < 0.0001, "line length {n}, column {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn centered_timing_changes_only_supported_restored_levels() {
+        let decoder = SstvDecoder::new();
+        let params = DecoderParams::default();
+        let sample_rate = 48_000;
+        let pixels: Vec<_> = (0..64)
+            .flat_map(|y| (0..64).map(move |x| if (8..48).contains(&y) { (x * 4) as u8 } else { (x / 4) as u8 }))
+            .collect();
+        let audio = crate::test_fixtures::encode_image_to_audio(&pixels, 64, sample_rate, params.line_duration_ms);
+        let decode =
+            |audio: &[f32], params: &DecoderParams| decoder.decode_levels_with_metadata(&[], audio, params, sample_rate).unwrap();
+        let opt_in = |params| DecoderParams {
+            centered_timing: true,
+            ..params
+        };
+
+        assert!(!params.centered_timing);
+        assert!(params.supports_centered_timing(sample_rate));
+        assert!(!params.supports_centered_timing(96_000));
+        let baseline = decode(&audio, &params);
+        let centered = decode(&audio, &opt_in(params));
+        assert!(baseline.sync_locked && centered.sync_locked);
+        assert!(baseline.picture_rows.is_some());
+        assert_eq!(baseline.picture_rows, centered.picture_rows);
+        assert_ne!(baseline.levels, centered.levels);
+
+        for unsupported in [
+            DecoderParams {
+                dc_restore: false,
+                ..params
+            },
+            DecoderParams {
+                sync_lock: false,
+                ..params
+            },
+            DecoderParams {
+                mode: DecoderMode::PseudoColor,
+                ..params
+            },
+            DecoderParams { width: 400, ..params },
+        ] {
+            assert!(!unsupported.supports_centered_timing(sample_rate));
+            assert_eq!(
+                decode(&audio, &unsupported).levels,
+                decode(&audio, &opt_in(unsupported)).levels
+            );
+        }
+
+        let unsynced: Vec<_> = (0..2_000).map(|x| x as f32 / 2_000.0).collect();
+        let centered = decode(&unsynced, &opt_in(params));
+        assert!(!centered.sync_locked);
+        assert_eq!(decode(&unsynced, &params).levels, centered.levels);
     }
 
     // ---- percentile_bounds: robustness to non-finite values ----

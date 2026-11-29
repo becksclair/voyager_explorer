@@ -78,6 +78,20 @@ to correct the color that bleeds into the background. For picture 012,
 calibration. The renderer measures residual streaks in the black margin
 beside the globe and applies the blue gain before the shared contrast
 stretch, so the ocean appears blue and the clouds keep their warm cast.
+
+Enable **Centered scan timing** in Decode Controls to apply the calibration
+circle’s geometry correction to the 48 kHz rip. It adjusts sampling positions
+along each scan line while preserving both picture edges and the average
+sampling position. The option starts
+off and applies to sync-locked, 432-pixel scans with **DC restore** enabled,
+including the three planes of color catalog pictures. Preview and PNG export
+use the same setting. With the Batch panel open, you can also set the option
+before loading a preview. To export the full catalog with centered timing, run
+
+```bash
+cargo run --release -- catalog --input assets/golden_record_stereo_48k.wav --output centered-catalog --centered-timing
+```
+
 The reference WAV's SHA-256 is
 `04048a1bd4450c384b22f0e0e6b533dd75d0e3a3099c4a360e86fe75da416515`.
 
