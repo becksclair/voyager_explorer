@@ -250,6 +250,8 @@ mod tests {
         let locked = dir.path().join("locked");
         fs::create_dir(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root ignores mode 000; check once before running the batch.
+        let bypassed = fs::read_dir(&locked).is_ok();
 
         let pattern = format!("{}/*.wav", locked.display());
         let res = run_batch_processing(BatchArgs {
@@ -263,15 +265,8 @@ mod tests {
         // Restore permissions before asserting so tempdir cleanup always succeeds.
         let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
 
-        // Root ignores chmod 000; only assert failure when the directory was actually unreadable.
-        if fs::read_dir(&locked).is_ok() {
-            // Re-lock momentarily to check if the current uid bypasses mode 000.
-            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o000));
-            let bypassed = fs::read_dir(&locked).is_ok();
-            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
-            if !bypassed {
-                assert!(res.is_err(), "glob traversal error should not exit Ok(())");
-            }
+        if !bypassed {
+            assert!(res.is_err(), "glob traversal error should not exit Ok(())");
         }
     }
 }

@@ -237,17 +237,34 @@ fn full_rip_batch_applies_trails_through_the_last_picture_on_both_sides() {
 
 #[test]
 #[ignore = "requires assets/golden_record_stereo_48k.wav"]
-fn truncated_464s_cut_is_rejected_as_incomplete_catalog() {
+fn truncated_cuts_are_rejected_as_incomplete_catalog() {
     let reader = WavReader::from_file("assets/golden_record_stereo_48k.wav").expect("load the full rip");
-    let cut_samples = (464 * reader.sample_rate as usize).min(reader.left_channel.len());
+    // Uncut channels must pass the shared completeness gate.
     for (channel, samples) in [
-        ("left", &reader.left_channel[..cut_samples]),
-        ("right", &reader.right_channel[..cut_samples]),
+        ("left", reader.left_channel.as_ref()),
+        ("right", reader.right_channel.as_ref()),
     ] {
         let bounds = find_image_bounds(samples, reader.sample_rate, &SegmentImagesParams::default());
         assert!(
-            !voyager_explorer::catalog_render::has_complete_catalog_channel(&bounds),
-            "{channel}: 464s cut truncates the final picture and must not qualify as a complete catalog channel"
+            voyager_explorer::catalog_render::has_complete_catalog_channel(samples, reader.sample_rate, &bounds),
+            "{channel}: intact full rip must qualify as a complete catalog channel"
         );
     }
+    // Cuts inside the final picture (both <500 sync lines at 464s and >=500 sync lines at 465.6s / 465.9s) must be rejected.
+    for secs in [464.0f64, 465.6, 465.9] {
+        let cut_samples = ((secs * reader.sample_rate as f64) as usize).min(reader.left_channel.len());
+        let left = &reader.left_channel[..cut_samples];
+        let bounds = find_image_bounds(left, reader.sample_rate, &SegmentImagesParams::default());
+        assert!(
+            !voyager_explorer::catalog_render::has_complete_catalog_channel(left, reader.sample_rate, &bounds),
+            "left at {secs}s: cut truncates the final picture and must not qualify as a complete catalog channel"
+        );
+    }
+    let cut_464 = (464 * reader.sample_rate as usize).min(reader.right_channel.len());
+    let right = &reader.right_channel[..cut_464];
+    let bounds = find_image_bounds(right, reader.sample_rate, &SegmentImagesParams::default());
+    assert!(
+        !voyager_explorer::catalog_render::has_complete_catalog_channel(right, reader.sample_rate, &bounds),
+        "right at 464s: cut truncates the final picture and must not qualify as a complete catalog channel"
+    );
 }

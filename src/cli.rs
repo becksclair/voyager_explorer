@@ -739,7 +739,7 @@ fn export_catalog(
         let samples = reader.get_samples(channel);
         let detected = find_image_bounds(samples, reader.sample_rate, &Default::default());
         anyhow::ensure!(
-            has_complete_catalog_channel(&detected),
+            has_complete_catalog_channel(samples, reader.sample_rate, &detected),
             "{channel:?} channel does not contain 78 complete catalog frames"
         );
         let bounds: Vec<_> = detected.into_iter().map(|b| b.start_sample..b.end_sample).collect();

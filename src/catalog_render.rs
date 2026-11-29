@@ -5,17 +5,29 @@ use std::ops::Range;
 use anyhow::{ensure, Context, Result};
 use image::{DynamicImage, GrayImage, RgbImage};
 
-use crate::analysis::picture::MIN_WHOLE_PICTURE_ROWS;
-use crate::analysis::ImageBounds;
+use crate::analysis::picture::{find_picture_on_syncs, MIN_WHOLE_PICTURE_ROWS};
+use crate::analysis::sync::track_line_syncs;
+use crate::analysis::{ImageBounds, SyncParams};
 use crate::audio::WaveformChannel;
 use crate::catalog::{channel_catalog, color_triplets, FRAMES_PER_CHANNEL};
 use crate::pipeline::{display_crop_cols, registration_lags};
 use crate::sstv::{normalize_levels, percentile_bounds, DecoderParams, SstvDecoder, DC_RESTORE_PREROLL_SECS};
 
 /// Whether segmented bounds cover a complete 78-frame catalog channel without
-/// truncated pictures (for example, a recording cut mid-frame).
-pub fn has_complete_catalog_channel(bounds: &[ImageBounds]) -> bool {
-    bounds.len() == FRAMES_PER_CHANNEL && bounds.iter().all(|b| b.line_count >= MIN_WHOLE_PICTURE_ROWS)
+/// truncated pictures (including cuts inside the opening or closing frame).
+pub fn has_complete_catalog_channel(samples: &[f32], sample_rate: u32, bounds: &[ImageBounds]) -> bool {
+    if bounds.len() != FRAMES_PER_CHANNEL || bounds.iter().any(|b| b.line_count < MIN_WHOLE_PICTURE_ROWS) {
+        return false;
+    }
+    let sync_params = SyncParams::default();
+    let has_whole_edge_picture = |bound: &ImageBounds| {
+        let Some(frame) = samples.get(bound.start_sample..bound.end_sample) else {
+            return false;
+        };
+        let syncs = track_line_syncs(frame, sample_rate, &sync_params);
+        find_picture_on_syncs(frame, &syncs, true).is_some()
+    };
+    has_whole_edge_picture(&bounds[0]) && has_whole_edge_picture(&bounds[FRAMES_PER_CHANNEL - 1])
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -398,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_completeness_check_rejects_truncated_final_frame() {
+    fn catalog_completeness_check_rejects_short_or_unframed_channels() {
         let mut bounds: Vec<_> = (0..FRAMES_PER_CHANNEL)
             .map(|i| ImageBounds {
                 start_sample: i * 1000,
@@ -410,10 +422,14 @@ mod tests {
                 confidence: 1.0,
             })
             .collect();
-        assert!(has_complete_catalog_channel(&bounds));
+        let silence = vec![0.0f32; FRAMES_PER_CHANNEL * 1000];
+        assert!(
+            !has_complete_catalog_channel(&silence, 48_000, &bounds),
+            "edge frames without a complete burst+picture+leader must be rejected"
+        );
         bounds[FRAMES_PER_CHANNEL - 1].line_count = 450;
-        assert!(!has_complete_catalog_channel(&bounds));
+        assert!(!has_complete_catalog_channel(&silence, 48_000, &bounds));
         bounds.pop();
-        assert!(!has_complete_catalog_channel(&bounds));
+        assert!(!has_complete_catalog_channel(&silence, 48_000, &bounds));
     }
 }

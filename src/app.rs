@@ -102,6 +102,11 @@ impl RestartRetry {
     }
 }
 
+struct ScannedBounds {
+    ranges: Vec<Range<usize>>,
+    complete_catalog: bool,
+}
+
 /// Which preview path to resume at the current playhead when the scan finishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScanPreview {
@@ -165,7 +170,7 @@ pub struct VoyagerApp {
     /// at a time from these, so a multi-image file shows a recognizable frame
     /// instead of an arbitrary time window.
     image_bounds: Vec<Range<usize>>,
-    image_bounds_rx: Option<std::sync::mpsc::Receiver<Vec<crate::analysis::ImageBounds>>>,
+    image_bounds_rx: Option<std::sync::mpsc::Receiver<ScannedBounds>>,
     catalog_pictures: Vec<CatalogPicture>,
     /// The latest preview requested during the scan. Catalog requests wait for
     /// bounds; diagnostic requests can show a window in the meantime.
@@ -556,12 +561,18 @@ impl VoyagerApp {
             let start = Instant::now();
             let params = crate::analysis::SegmentImagesParams::default();
             let bounds = crate::analysis::find_image_bounds(&samples, sample_rate, &params);
+            let complete_catalog = has_complete_catalog_channel(&samples, sample_rate, &bounds);
+            let ranges: Vec<Range<usize>> = bounds.into_iter().map(|b| b.start_sample..b.end_sample).collect();
             tracing::info!(
-                count = bounds.len(),
+                count = ranges.len(),
+                complete_catalog,
                 elapsed_ms = start.elapsed().as_millis() as u64,
                 "Background image-bounds scan completed"
             );
-            let _ = tx.send(bounds);
+            let _ = tx.send(ScannedBounds {
+                ranges,
+                complete_catalog,
+            });
         });
         self.image_bounds_rx = Some(rx);
     }
@@ -591,10 +602,9 @@ impl VoyagerApp {
         };
         let waiting_for_catalog = self.awaiting_catalog_scan();
         match rx.try_recv() {
-            Ok(bounds) => {
-                let complete_catalog = has_complete_catalog_channel(&bounds);
-                self.image_bounds = bounds.into_iter().map(|b| b.start_sample..b.end_sample).collect();
-                if complete_catalog && self.wav_reader.as_ref().is_some_and(WavReader::has_distinct_stereo_channels) {
+            Ok(scanned) => {
+                self.image_bounds = scanned.ranges;
+                if scanned.complete_catalog && self.wav_reader.as_ref().is_some_and(WavReader::has_distinct_stereo_channels) {
                     self.catalog_pictures = catalog_pictures(self.selected_channel);
                 }
             }
@@ -1769,25 +1779,14 @@ impl eframe::App for VoyagerApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{catalog_pictures, PreviewMode, RestartRetry, VoyagerApp, WaveformChannel, RESTART_RETRY_INTERVAL};
-    use crate::analysis::ImageBounds;
+    use super::{
+        catalog_pictures, PreviewMode, RestartRetry, ScannedBounds, VoyagerApp, WaveformChannel, RESTART_RETRY_INTERVAL,
+    };
     use crate::catalog::FRAMES_PER_CHANNEL;
     use crate::sstv::{DecoderParams, RestorationTrial};
     use std::time::{Duration, Instant};
 
-    fn test_bound(start_sample: usize, end_sample: usize, line_count: usize) -> ImageBounds {
-        ImageBounds {
-            start_sample,
-            end_sample,
-            start_secs: 0.0,
-            end_secs: 0.0,
-            line_count,
-            median_interval_samples: 400.0,
-            confidence: 1.0,
-        }
-    }
-
-    fn scanning_stereo() -> (VoyagerApp, std::sync::mpsc::Sender<Vec<ImageBounds>>) {
+    fn scanning_stereo() -> (VoyagerApp, std::sync::mpsc::Sender<ScannedBounds>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let app = VoyagerApp {
             wav_reader: Some(crate::audio::WavReader {
@@ -1883,11 +1882,10 @@ mod tests {
         assert_eq!(app.decode_worker.pending(), 0);
 
         // The two seeks land on different catalog pictures.
-        tx.send(
-            (0..FRAMES_PER_CHANNEL)
-                .map(|i| test_bound(i * 400, (i + 1) * 400, 520))
-                .collect(),
-        )
+        tx.send(ScannedBounds {
+            ranges: (0..FRAMES_PER_CHANNEL).map(|i| i * 400..(i + 1) * 400).collect(),
+            complete_catalog: true,
+        })
         .unwrap();
         app.poll_image_bounds(&ctx);
         assert!(app.catalog_active());
@@ -1903,7 +1901,11 @@ mod tests {
             let (mut app, tx) = scanning_stereo();
             app.seek_to_next_sync();
             if !disconnected {
-                tx.send(vec![]).unwrap();
+                tx.send(ScannedBounds {
+                    ranges: vec![],
+                    complete_catalog: false,
+                })
+                .unwrap();
             }
             drop(tx);
             app.poll_image_bounds(&egui::Context::default());
@@ -2035,11 +2037,11 @@ mod tests {
             channels: 2,
         });
         app.seek_to_next_sync();
-        let mut bounds: Vec<_> = (0..FRAMES_PER_CHANNEL)
-            .map(|i| test_bound(i * 800, (i + 1) * 800, 520))
-            .collect();
-        bounds[FRAMES_PER_CHANNEL - 1].line_count = 319;
-        tx.send(bounds).unwrap();
+        tx.send(ScannedBounds {
+            ranges: (0..FRAMES_PER_CHANNEL).map(|i| i * 800..(i + 1) * 800).collect(),
+            complete_catalog: false,
+        })
+        .unwrap();
         app.poll_image_bounds(&ctx);
         assert!(!app.catalog_active(), "truncated final frame must not activate catalog mode");
         assert_eq!(

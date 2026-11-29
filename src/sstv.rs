@@ -2305,14 +2305,21 @@ mod tests {
         let width = 64;
         let height = 80;
         let mut levels = vec![0.25f32; width * height];
-        levels[width * 10 + 12] = f32::NAN;
+        for y in 0..height {
+            let parity = if y % 2 == 0 { 0.1 } else { -0.1 };
+            levels[y * width + 11] = 0.25 + parity;
+            levels[y * width + 13] = 0.25 + parity;
+            // Fill column 12 with NaN so its per-half median is NaN (making `cross` NaN).
+            levels[y * width + 12] = f32::NAN;
+        }
         let before = levels.clone();
         subtract_alternating_profile(&mut levels, width);
         for (a, b) in levels.iter().zip(&before) {
             if b.is_nan() {
                 assert!(a.is_nan());
             } else {
-                assert_eq!(a, b, "NaN correlation must not poison other samples");
+                assert!(a.is_finite(), "NaN correlation must not poison finite neighboring columns");
+                assert_eq!(a, b, "NaN correlation must leave finite samples unchanged");
             }
         }
     }

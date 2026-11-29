@@ -138,7 +138,7 @@ pub(crate) fn find_picture_rows_resampled(levels: &[f32], width: usize, samples_
 
 /// Measure rows directly from the synchronized audio during segmentation.
 /// A repair needs a measured noise floor, a start burst and trailing leader.
-pub(super) fn find_picture_on_syncs(samples: &[f32], syncs: &[usize], require_whole: bool) -> Option<Range<usize>> {
+pub(crate) fn find_picture_on_syncs(samples: &[f32], syncs: &[usize], require_whole: bool) -> Option<Range<usize>> {
     let rows: Vec<_> = syncs
         .windows(2)
         .map(|sync| RowStats::measure_line(&samples[sync[0]..sync[1]], false))
