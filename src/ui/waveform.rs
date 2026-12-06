@@ -20,6 +20,15 @@ pub struct WaveformPanel {
     envelope: Vec<(f32, f32)>,
 }
 
+struct WaveformDraw<'a> {
+    rect: egui::Rect,
+    samples: &'a [f32],
+    sample_rate: u32,
+    current_position: usize,
+    hover_position: Option<f32>,
+    sync_positions: &'a [usize],
+}
+
 impl WaveformPanel {
     /// Drop the cached envelope. Must be called when a new file is loaded:
     /// the cache key uses buffer address + length, and the allocator can hand
@@ -96,28 +105,29 @@ impl WaveformPanel {
 
         self.draw_internal(
             ui,
-            &rect,
-            samples,
-            reader.sample_rate,
-            current_position_samples,
-            *hover_position,
-            sync_positions,
+            &WaveformDraw {
+                rect,
+                samples,
+                sample_rate: reader.sample_rate,
+                current_position: current_position_samples,
+                hover_position: *hover_position,
+                sync_positions,
+            },
         );
 
         seek_to
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_internal(
-        &mut self,
-        ui: &mut egui::Ui,
-        rect: &egui::Rect,
-        samples: &[f32],
-        sample_rate: u32,
-        current_position: usize,
-        hover_position: Option<f32>,
-        sync_positions: &[usize],
-    ) {
+    fn draw_internal(&mut self, ui: &mut egui::Ui, view: &WaveformDraw<'_>) {
+        let WaveformDraw {
+            rect,
+            samples,
+            sample_rate,
+            current_position,
+            hover_position,
+            sync_positions,
+        } = *view;
+        let rect = &rect;
         if !ui.is_rect_visible(*rect) {
             return;
         }

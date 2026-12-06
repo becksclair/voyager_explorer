@@ -20,7 +20,7 @@ pub fn run_batch_processing(args: BatchArgs) -> Result<()> {
     run_batch_with_trial(args, RestorationTrial::Off)
 }
 
-pub(crate) fn run_batch_with_trial(args: BatchArgs, trial: RestorationTrial) -> Result<()> {
+pub fn run_batch_with_trial(args: BatchArgs, trial: RestorationTrial) -> Result<()> {
     tracing::info!("Starting batch processing");
     tracing::info!("Input pattern: {}", args.input_pattern);
     tracing::info!("Output directory: {:?}", args.output_dir);
