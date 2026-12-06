@@ -1,36 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // hide console window on Windows in release
-#![allow(rustdoc::missing_crate_level_docs)] // it's an example
-
-use eframe::egui;
-use tracing_subscriber::{fmt, EnvFilter};
-
-mod app;
-use app::VoyagerApp;
-
-pub mod analysis;
-pub mod audio;
-pub mod audio_state;
-pub mod batch;
-pub mod catalog;
-pub mod catalog_render;
-pub mod cli;
-pub mod config;
-pub mod destripe;
-pub mod error;
-pub mod image_output;
-pub mod metrics;
-pub mod pipeline;
-pub mod services;
-pub mod sstv;
-pub mod test_fixtures;
-pub mod ui;
-pub mod utils;
 
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-
-use crate::sstv::DecoderMode;
+use eframe::egui;
+use tracing_subscriber::{fmt, EnvFilter};
+use voyager_explorer::app::VoyagerApp;
+use voyager_explorer::cli::CliMode;
+use voyager_explorer::{batch, cli, sstv, ui};
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -56,8 +33,8 @@ enum Commands {
         output: PathBuf,
 
         /// Decoder mode (Grayscale or PseudoColor)
-        #[arg(short, long, value_enum, default_value_t = ModeArg::Grayscale)]
-        mode: ModeArg,
+        #[arg(short, long, value_enum, default_value_t = CliMode::Grayscale)]
+        mode: CliMode,
 
         /// Disable AC-coupling DC restoration (inverse high-pass filter)
         #[arg(long, default_value_t = false)]
@@ -75,21 +52,6 @@ enum Commands {
     /// Diagnostics: decode windows, spectrograms, sync detection, stats
     #[command(flatten)]
     Diagnostics(cli::DiagnosticsCommand),
-}
-
-#[derive(clap::ValueEnum, Clone, Debug)]
-enum ModeArg {
-    Grayscale,
-    PseudoColor,
-}
-
-impl From<ModeArg> for DecoderMode {
-    fn from(val: ModeArg) -> Self {
-        match val {
-            ModeArg::Grayscale => DecoderMode::Grayscale,
-            ModeArg::PseudoColor => DecoderMode::PseudoColor,
-        }
-    }
 }
 
 fn main() -> eframe::Result {

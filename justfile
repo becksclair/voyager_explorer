@@ -101,6 +101,11 @@ coverage:
 docs:
     cargo doc --open
 
+# Check rustdoc builds without warnings under both feature configurations
+docs-check:
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features audio_playback
+
 # Regenerate the multi-image test excerpt from the 48 kHz stereo rip:
 # left channel, lead-in tone + 16 frames (calibration circle through the
 # "Home"/Earth color triplet). Both WAVs are gitignored; this needs the
@@ -112,7 +117,7 @@ fixtures:
     @echo "✓ assets/golden_record_excerpt_48k.wav — 16 frames (calibration → Earth)"
 
 # Run all CI checks (excluding builds) - run this before pushing
-ci: fmt-check clippy-all test-all check-all
+ci: fmt-check clippy-all test-all check-all docs-check
     @echo "✓ All CI checks passed!"
 
 # Clean build artifacts

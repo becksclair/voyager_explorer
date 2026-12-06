@@ -54,9 +54,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 hdrhistogram = "7.5"
 
 [dev-dependencies]
-tempfile = "3.23"
 criterion = { version = "0.5", features = ["html_reports"] }
 proptest = "1.5"
+
+[lints.clippy]
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
 
 [[bench]]
 name = "audio_seek"

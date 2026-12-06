@@ -12,8 +12,8 @@ Prefer small, incremental changes that keep the app running.
   — sandboxed environments without audio libraries.
 - Single test: `cargo test audio::tests::test_mono_wav_loading`.
 - **Before declaring any task complete, run `just ci`** — format check,
-  clippy and tests on both feature configurations, type checks.
-  `just --list` shows all recipes.
+  clippy, tests, type checks, and `cargo doc` (`-D warnings`) on both feature
+  configurations. `just --list` shows all recipes.
 - Test assets (gitignored): `assets/sync_image1.wav` is the
   calibration-circle-only oracle; `assets/golden_record_excerpt_48k.wav`
   is the multi-image fixture (left channel, lead-in tone + 16 frames,
@@ -30,8 +30,10 @@ Prefer small, incremental changes that keep the app running.
 
 ## Architecture
 
-- `main.rs` — eframe entry point plus clap CLI: `batch`, the diagnostics
-  subcommands (flattened from `cli.rs`), and a `--load <wav>` GUI flag.
+- `lib.rs` / `main.rs` — `lib.rs` owns the full module tree (`app`, `services`,
+  `ui`, and the core decoder/analysis modules); `main.rs` is the thin eframe
+  binary entry point plus clap CLI (`batch`, the diagnostics subcommands
+  flattened from `cli.rs`, and `--load <wav>`).
 - `catalog_render.rs` maps each published catalog entry to its source ranges
   and renders the oriented picture. The desktop Catalog preview and its PNG
   export share these pixels with the `catalog --input WAV --output NEW_DIR`
@@ -45,8 +47,8 @@ Prefer small, incremental changes that keep the app running.
 - `cli.rs` — diagnostics harness: `decode` (time window → PNG with
   rotate/flip/invert/gamma), `spectrogram`, `syncs`, `classify`, `stats`,
   `segment` (auto image-boundary catalog, optional per-image PNG decode
-  that also lists each frame's detected picture rows),
-  `carve`. Thin shims over `analysis/` + `pipeline`; this is the
+  that also lists each frame's detected picture rows), `catalog` (full 116-
+  picture export), `carve`. Thin shims over `analysis/` + `pipeline`; this is the
   agent-facing iteration loop against the real assets in `assets/`.
 - `app.rs` (`VoyagerApp`) — composition root: UI layout, playback state,
   and panel wiring. Orchestration lives in `services/`. The preview

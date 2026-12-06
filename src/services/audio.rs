@@ -30,12 +30,10 @@ impl AudioBufferSource {
     ///
     /// # Errors
     ///
-    /// Returns [`AudioError::InvalidParams`] if:
-    /// - `offset >= buffer.len()` (offset out of bounds)
-    /// - `channels == 0` (invalid channel count)
-    /// - `sample_rate == 0` (invalid sample rate)
+    /// - [`AudioError::BufferTooShort`] if `offset >= buffer.len()`
+    /// - [`AudioError::UnsupportedChannels`] if `channels == 0`
+    /// - [`AudioError::InvalidSampleRate`] if `sample_rate == 0`
     pub fn new(buffer: Arc<[f32]>, offset: usize, sample_rate: u32, channels: u16) -> Result<Self, AudioError> {
-        // Validate offset
         if offset >= buffer.len() {
             return Err(AudioError::BufferTooShort {
                 needed: offset + 1,
@@ -43,12 +41,10 @@ impl AudioBufferSource {
             });
         }
 
-        // Validate channels
         if channels == 0 {
             return Err(AudioError::UnsupportedChannels { channels });
         }
 
-        // Validate sample rate
         if sample_rate == 0 {
             return Err(AudioError::InvalidSampleRate { rate: sample_rate });
         }
